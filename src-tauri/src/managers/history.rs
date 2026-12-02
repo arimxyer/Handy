@@ -1,14 +1,16 @@
 use anyhow::Result;
 use chrono::{DateTime, Local, Utc};
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use rusqlite::{params, Connection, OptionalExtension};
-use rusqlite_migration::{Migrations, M};
+use rusqlite_migration::{MigrationDefinitionError, Migrations, M};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::fs;
 use std::path::PathBuf;
 use tauri::AppHandle;
 use tauri_specta::Event;
+
+use crate::language_detection::{LanguageDecision, LanguageSource};
 
 /// Database migrations for transcription history.
 /// Each migration is applied in order. The library tracks which migrations
@@ -61,6 +63,21 @@ static MIGRATIONS: &[M] = &[
     M::up("ALTER TABLE document_tabs ADD COLUMN auto_labeled INTEGER NOT NULL DEFAULT 0;"),
 ];
 
+/// Nullable columns added outside [`MIGRATIONS`]; see
+/// [`HistoryManager::apply_migrations`].
+const ADDED_COLUMNS: &[&str] = &[
+    "source_name",
+    "language",
+    "language_source",
+    "original_transcription_text",
+];
+
+/// Every column a [`HistoryEntry`] is read from.
+const ENTRY_COLUMNS: &str = "id, file_name, timestamp, saved, title, transcription_text, \
+    post_processed_text, post_process_prompt, post_process_requested, source, source_name, \
+    language, language_source, \
+    (SELECT COUNT(*) FROM transcription_versions WHERE history_entry_id = transcription_history.id) AS version_count";
+
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]
 pub struct PaginatedHistory {
     pub entries: Vec<HistoryEntry>,
@@ -91,6 +108,10 @@ pub struct HistoryEntry {
     pub post_process_requested: bool,
     pub version_count: i64,
     pub source: String,
+    /// Imported file name; absent for dictations and text documents.
+    pub source_name: Option<String>,
+    pub language: Option<String>,
+    pub language_source: Option<LanguageSource>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]
@@ -121,6 +142,14 @@ pub struct HistoryManager {
     db_path: PathBuf,
 }
 
+/// A transcription's language as its two columns.
+fn split_language(language: Option<LanguageDecision>) -> (Option<String>, Option<LanguageSource>) {
+    match language {
+        Some(decision) => (decision.language, Some(decision.source)),
+        None => (None, None),
+    }
+}
+
 impl HistoryManager {
     pub fn new(app_handle: &AppHandle) -> Result<Self> {
         // Create recordings directory in app data dir
@@ -149,28 +178,20 @@ impl HistoryManager {
     fn init_database(&self) -> Result<()> {
         info!("Initializing database at {:?}", self.db_path);
 
-        let mut conn = Connection::open(&self.db_path)?;
-        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-
-        // Handle migration from tauri-plugin-sql to rusqlite_migration
-        // tauri-plugin-sql used _sqlx_migrations table, rusqlite_migration uses user_version pragma
-        self.migrate_from_tauri_plugin_sql(&conn)?;
-        Self::repair_legacy_insiders_schema(&conn)?;
-
-        // Create migrations object and run to latest version
-        let migrations = Migrations::new(MIGRATIONS.to_vec());
+        let mut conn = Self::open_connection(&self.db_path)?;
 
         // Validate migrations in debug builds
         #[cfg(debug_assertions)]
-        migrations.validate().expect("Invalid migrations");
+        Migrations::new(MIGRATIONS.to_vec())
+            .validate()
+            .expect("Invalid migrations");
 
         // Get current version before migration
         let version_before: i32 =
             conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         debug!("Database version before migration: {}", version_before);
 
-        // Apply any pending migrations
-        migrations.to_latest(&mut conn)?;
+        Self::apply_migrations(&mut conn)?;
 
         // Get version after migration
         let version_after: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -190,25 +211,63 @@ impl HistoryManager {
     fn repair_legacy_insiders_schema(conn: &Connection) -> Result<()> {
         let current_version: i32 =
             conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-
-        if current_version < 8 {
+        if !(8..=MIGRATIONS.len() as i32).contains(&current_version)
+            || !Self::table_exists(conn, "transcription_versions")?
+            || !Self::column_exists(conn, "transcription_history", "source")?
+        {
             return Ok(());
         }
 
-        let has_versions = Self::table_exists(conn, "transcription_versions")?;
-        let has_source = Self::column_exists(conn, "transcription_history", "source")?;
-        let has_post_process_requested =
-            Self::column_exists(conn, "transcription_history", "post_process_requested")?;
-
-        if has_versions && has_source && !has_post_process_requested {
-            info!("Repairing pre-v0.8.3 insiders history schema");
-            conn.execute(
+        // Early insiders had eight migrations, before post_process_requested
+        // was inserted at position four. Old repairs also stamped twelve
+        // without creating document_tabs. Resume from the actual tab schema.
+        let tx = conn.unchecked_transaction()?;
+        if !Self::column_exists(&tx, "transcription_history", "post_process_requested")? {
+            tx.execute(
                 "ALTER TABLE transcription_history ADD COLUMN post_process_requested BOOLEAN NOT NULL DEFAULT 0",
                 [],
             )?;
-            conn.pragma_update(None, "user_version", MIGRATIONS.len() as i32)?;
         }
+        let version = if !Self::table_exists(&tx, "document_tabs")? {
+            9
+        } else if !Self::column_exists(&tx, "document_tabs", "history_entry_id")? {
+            10
+        } else if !Self::column_exists(&tx, "document_tabs", "auto_labeled")? {
+            11
+        } else {
+            12
+        };
+        tx.execute(
+            "CREATE INDEX IF NOT EXISTS idx_transcription_versions_entry_id ON transcription_versions(history_entry_id)",
+            [],
+        )?;
+        tx.pragma_update(None, "user_version", version)?;
+        tx.commit()?;
+        Ok(())
+    }
 
+    /// Keep the insiders migration sequence and add nullable metadata without
+    /// changing its version. Newer additive schemas remain readable.
+    fn apply_migrations(conn: &mut Connection) -> Result<()> {
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        Self::migrate_from_tauri_plugin_sql(conn)?;
+        Self::repair_legacy_insiders_schema(conn)?;
+        match Migrations::new(MIGRATIONS.to_vec()).to_latest(conn) {
+            Err(rusqlite_migration::Error::MigrationDefinition(
+                MigrationDefinitionError::DatabaseTooFarAhead,
+            )) => warn!("history.db is newer; opening it without numbered migrations"),
+            other => other?,
+        }
+        let tx = conn.transaction()?;
+        for column in ADDED_COLUMNS {
+            if !Self::column_exists(&tx, "transcription_history", column)? {
+                tx.execute(
+                    &format!("ALTER TABLE transcription_history ADD COLUMN {column} TEXT"),
+                    [],
+                )?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -221,21 +280,18 @@ impl HistoryManager {
     }
 
     fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
-        let mut stmt = conn.prepare(&format!("PRAGMA table_info({})", table))?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
-        for row in rows {
-            if row? == column {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(conn.query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info(?1) WHERE name = ?2",
+            params![table, column],
+            |row| row.get(0),
+        )?)
     }
 
     /// Migrate from tauri-plugin-sql's migration tracking to rusqlite_migration's.
     /// tauri-plugin-sql used a _sqlx_migrations table, while rusqlite_migration uses
     /// SQLite's user_version pragma. This function checks if the old system was in use
     /// and sets the user_version accordingly so migrations don't re-run.
-    fn migrate_from_tauri_plugin_sql(&self, conn: &Connection) -> Result<()> {
+    fn migrate_from_tauri_plugin_sql(conn: &Connection) -> Result<()> {
         // Check if the old _sqlx_migrations table exists
         let has_sqlx_migrations: bool = conn
             .query_row(
@@ -288,10 +344,14 @@ impl HistoryManager {
         Ok(())
     }
 
-    fn get_connection(&self) -> Result<Connection> {
-        let conn = Connection::open(&self.db_path)?;
+    fn open_connection(path: &std::path::Path) -> Result<Connection> {
+        let conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         Ok(conn)
+    }
+
+    fn get_connection(&self) -> Result<Connection> {
+        Self::open_connection(&self.db_path)
     }
 
     fn map_history_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
@@ -307,6 +367,12 @@ impl HistoryManager {
             post_process_requested: row.get("post_process_requested")?,
             version_count: row.get("version_count")?,
             source: row.get("source")?,
+            source_name: row.get("source_name")?,
+            language: row.get("language")?,
+            language_source: row
+                .get::<_, Option<String>>("language_source")?
+                .as_deref()
+                .and_then(LanguageSource::parse),
         })
     }
 
@@ -323,90 +389,87 @@ impl HistoryManager {
         post_process_requested: bool,
         post_processed_text: Option<String>,
         post_process_prompt: Option<String>,
+        language: Option<LanguageDecision>,
     ) -> Result<HistoryEntry> {
-        let timestamp = Utc::now().timestamp();
-        let title = self.format_timestamp_title(timestamp);
-
-        let saved_entry = self.save_to_database(
+        let (language, language_source) = split_language(language);
+        let entry = self.insert_entry(HistoryEntry {
+            id: 0,
             file_name,
-            timestamp,
-            title,
-            transcription_text,
-            post_process_requested,
-            post_processed_text,
-            post_process_prompt,
-            "voice",
-        )?;
-
-        self.cleanup_old_entries()?;
-
-        let conn = self.get_connection()?;
-        if let Some(entry) = Self::get_entry_by_id_with_conn(&conn, saved_entry.id)? {
-            if let Err(e) = (HistoryUpdatePayload::Added {
-                entry: entry.clone(),
-            })
-            .emit(&self.app_handle)
-            {
-                error!("Failed to emit history update event: {}", e);
-            }
-            Ok(entry)
-        } else {
-            Ok(saved_entry)
-        }
-    }
-
-    fn save_to_database(
-        &self,
-        file_name: String,
-        timestamp: i64,
-        title: String,
-        transcription_text: String,
-        post_process_requested: bool,
-        post_processed_text: Option<String>,
-        post_process_prompt: Option<String>,
-        source: &str,
-    ) -> Result<HistoryEntry> {
-        let conn = self.get_connection()?;
-        conn.execute(
-            "INSERT INTO transcription_history (
-                file_name,
-                timestamp,
-                saved,
-                title,
-                transcription_text,
-                post_processed_text,
-                post_process_prompt,
-                post_process_requested,
-                source
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                &file_name,
-                timestamp,
-                false,
-                &title,
-                &transcription_text,
-                &post_processed_text,
-                &post_process_prompt,
-                post_process_requested,
-                source
-            ],
-        )?;
-
-        let entry = HistoryEntry {
-            id: conn.last_insert_rowid(),
-            file_name,
-            timestamp,
+            timestamp: Utc::now().timestamp(),
             saved: false,
-            title,
+            title: String::new(),
             transcription_text,
             post_processed_text,
             post_process_prompt,
             post_process_requested,
             version_count: 0,
-            source: source.to_string(),
-        };
+            source: "voice".to_string(),
+            source_name: None,
+            language,
+            language_source,
+        })?;
 
-        debug!("Saved {} entry to database", source);
+        self.cleanup_old_entries()?;
+
+        Ok(entry)
+    }
+
+    /// Save the entry for a file whose audio is already at `file_name`.
+    /// Retention never removes it (only deleting it does); never
+    /// post-processed.
+    pub fn save_file_entry(&self, file_name: String, source_name: String) -> Result<HistoryEntry> {
+        self.insert_entry(HistoryEntry {
+            id: 0,
+            file_name,
+            timestamp: Utc::now().timestamp(),
+            saved: false,
+            title: String::new(),
+            transcription_text: String::new(),
+            post_processed_text: None,
+            post_process_prompt: None,
+            post_process_requested: false,
+            version_count: 0,
+            source: "voice".to_string(),
+            source_name: Some(source_name),
+            language: None,
+            language_source: None,
+        })
+    }
+
+    /// Insert `entry`, filling in its id and title, and announce it.
+    fn insert_entry(&self, mut entry: HistoryEntry) -> Result<HistoryEntry> {
+        entry.title = self.format_timestamp_title(entry.timestamp);
+
+        let conn = self.get_connection()?;
+        conn.execute(
+            "INSERT INTO transcription_history (
+                file_name, timestamp, saved, title, transcription_text,
+                post_processed_text, post_process_prompt, post_process_requested,
+                source, source_name, language, language_source
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                &entry.file_name,
+                entry.timestamp,
+                entry.saved,
+                &entry.title,
+                &entry.transcription_text,
+                &entry.post_processed_text,
+                &entry.post_process_prompt,
+                entry.post_process_requested,
+                &entry.source,
+                &entry.source_name,
+                &entry.language,
+                entry.language_source.map(LanguageSource::as_str),
+            ],
+        )?;
+        entry.id = conn.last_insert_rowid();
+        if let Err(e) = (HistoryUpdatePayload::Added {
+            entry: entry.clone(),
+        })
+        .emit(&self.app_handle)
+        {
+            error!("Failed to emit history update event: {}", e);
+        }
         Ok(entry)
     }
 
@@ -417,32 +480,16 @@ impl HistoryManager {
         transcription_text: String,
         post_processed_text: Option<String>,
         post_process_prompt: Option<String>,
+        language: Option<LanguageDecision>,
     ) -> Result<HistoryEntry> {
         let conn = self.get_connection()?;
-        let updated = conn.execute(
-            "UPDATE transcription_history
-             SET transcription_text = ?1,
-                 post_processed_text = ?2,
-                 post_process_prompt = ?3
-             WHERE id = ?4",
-            params![
-                transcription_text,
-                post_processed_text,
-                post_process_prompt,
-                id
-            ],
-        )?;
-
-        if updated == 0 {
-            return Err(anyhow::anyhow!("History entry {} not found", id));
-        }
-
-        let entry = conn.query_row(
-            "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, source,
-             (SELECT COUNT(*) FROM transcription_versions WHERE history_entry_id = transcription_history.id) AS version_count
-             FROM transcription_history WHERE id = ?1",
-            params![id],
-            Self::map_history_entry,
+        let entry = Self::update_transcription_with_conn(
+            &conn,
+            id,
+            &transcription_text,
+            post_processed_text.as_deref(),
+            post_process_prompt.as_deref(),
+            language,
         )?;
 
         if let Err(e) = (HistoryUpdatePayload::Updated {
@@ -456,6 +503,41 @@ impl HistoryManager {
         Ok(entry)
     }
 
+    fn update_transcription_with_conn(
+        conn: &Connection,
+        id: i64,
+        transcription_text: &str,
+        post_processed_text: Option<&str>,
+        post_process_prompt: Option<&str>,
+        language: Option<LanguageDecision>,
+    ) -> Result<HistoryEntry> {
+        let (language, language_source) = split_language(language);
+        let updated = conn.execute(
+            "UPDATE transcription_history
+             SET original_transcription_text = COALESCE(
+                     original_transcription_text, NULLIF(transcription_text, '')),
+                 transcription_text = ?1,
+                 post_processed_text = ?2,
+                 post_process_prompt = ?3,
+                 language = ?4,
+                 language_source = ?5
+             WHERE id = ?6",
+            params![
+                transcription_text,
+                post_processed_text,
+                post_process_prompt,
+                language,
+                language_source.map(LanguageSource::as_str),
+                id,
+            ],
+        )?;
+        if updated == 0 {
+            return Err(anyhow::anyhow!("History entry {} not found", id));
+        }
+        Self::get_entry_by_id_with_conn(conn, id)?
+            .ok_or_else(|| anyhow::anyhow!("History entry {} not found after transcription", id))
+    }
+
     /// Save a text operation result to history (no audio file)
     pub fn save_text_operation(
         &self,
@@ -463,30 +545,22 @@ impl HistoryManager {
         result_text: String,
         prompt_name: String,
     ) -> Result<HistoryEntry> {
-        let timestamp = Utc::now().timestamp();
-        let title = self.format_timestamp_title(timestamp);
-        let file_name = format!("text-op-{}", timestamp);
-
-        let entry = self.save_to_database(
-            file_name,
-            timestamp,
-            title,
-            input_text,
-            false,
-            Some(result_text),
-            Some(prompt_name),
-            "text",
-        )?;
-
-        if let Err(e) = (HistoryUpdatePayload::Added {
-            entry: entry.clone(),
+        self.insert_entry(HistoryEntry {
+            id: 0,
+            file_name: format!("text-op-{}", Utc::now().timestamp()),
+            timestamp: Utc::now().timestamp(),
+            saved: false,
+            title: String::new(),
+            transcription_text: input_text,
+            post_process_requested: false,
+            post_processed_text: Some(result_text),
+            post_process_prompt: Some(prompt_name),
+            version_count: 0,
+            source: "text".to_string(),
+            source_name: None,
+            language: None,
+            language_source: None,
         })
-        .emit(&self.app_handle)
-        {
-            error!("Failed to emit history update event: {}", e);
-        }
-
-        Ok(entry)
     }
 
     pub fn cleanup_old_entries(&self) -> Result<()> {
@@ -548,29 +622,9 @@ impl HistoryManager {
 
     fn cleanup_by_count(&self, limit: usize) -> Result<()> {
         let conn = self.get_connection()?;
-
-        // Retention settings apply to recordings, not text-operation history.
-        let mut stmt = conn.prepare(
-            "SELECT id, file_name FROM transcription_history WHERE saved = 0 AND source = 'voice' ORDER BY timestamp DESC"
-        )?;
-
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, i64>("id")?, row.get::<_, String>("file_name")?))
-        })?;
-
-        let mut entries: Vec<(i64, String)> = Vec::new();
-        for row in rows {
-            entries.push(row?);
-        }
-
-        if entries.len() > limit {
-            let entries_to_delete = &entries[limit..];
-            let deleted_count = self.delete_entries_and_files(entries_to_delete)?;
-
-            if deleted_count > 0 {
-                debug!("Cleaned up {} old history entries by count", deleted_count);
-            }
-        }
+        let entries = Self::retention_entries(&conn, limit, None)?;
+        let deleted_count = self.delete_entries_and_files(&entries)?;
+        debug!("Cleaned up {} old history entries by count", deleted_count);
 
         Ok(())
     }
@@ -590,19 +644,7 @@ impl HistoryManager {
             _ => unreachable!("Should not reach here"),
         };
 
-        // Retention settings apply to recordings, not text-operation history.
-        let mut stmt = conn.prepare(
-            "SELECT id, file_name FROM transcription_history WHERE saved = 0 AND source = 'voice' AND timestamp < ?1",
-        )?;
-
-        let rows = stmt.query_map(params![cutoff_timestamp], |row| {
-            Ok((row.get::<_, i64>("id")?, row.get::<_, String>("file_name")?))
-        })?;
-
-        let mut entries_to_delete: Vec<(i64, String)> = Vec::new();
-        for row in rows {
-            entries_to_delete.push(row?);
-        }
+        let entries_to_delete = Self::retention_entries(&conn, 0, Some(cutoff_timestamp))?;
 
         let deleted_count = self.delete_entries_and_files(&entries_to_delete)?;
 
@@ -616,6 +658,24 @@ impl HistoryManager {
         Ok(())
     }
 
+    fn retention_entries(
+        conn: &Connection,
+        keep_count: usize,
+        cutoff: Option<i64>,
+    ) -> Result<Vec<(i64, String)>> {
+        let mut stmt = conn.prepare(
+            "SELECT id, file_name FROM transcription_history
+             WHERE saved = 0 AND source = 'voice' AND source_name IS NULL
+               AND (?1 IS NULL OR timestamp < ?1)
+             ORDER BY timestamp DESC, id DESC LIMIT -1 OFFSET ?2",
+        )?;
+        let rows = stmt.query_map(params![cutoff, i64::try_from(keep_count)?], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
     pub async fn get_history_entries(
         &self,
         source: Option<&str>,
@@ -623,41 +683,28 @@ impl HistoryManager {
         limit: Option<usize>,
     ) -> Result<PaginatedHistory> {
         let conn = self.get_connection()?;
-        let limit = limit.map(|l| l.min(100));
+        Self::get_history_entries_with_conn(&conn, source, cursor, limit)
+    }
 
-        let select = "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, source,
-             (SELECT COUNT(*) FROM transcription_versions WHERE history_entry_id = transcription_history.id) AS version_count
-             FROM transcription_history";
-
-        let (where_clause, params_vec): (String, Vec<Box<dyn rusqlite::types::ToSql>>) =
-            match (source, cursor) {
-                (Some(source), Some(cursor)) => (
-                    " WHERE source = ?1 AND id < ?2".to_string(),
-                    vec![Box::new(source.to_string()), Box::new(cursor)],
-                ),
-                (Some(source), None) => (
-                    " WHERE source = ?1".to_string(),
-                    vec![Box::new(source.to_string())],
-                ),
-                (None, Some(cursor)) => (" WHERE id < ?1".to_string(), vec![Box::new(cursor)]),
-                (None, None) => ("".to_string(), vec![]),
-            };
-
-        let mut sql = format!("{}{} ORDER BY id DESC", select, where_clause);
-        let mut params_vec = params_vec;
-        if let Some(limit) = limit {
-            sql.push_str(&format!(" LIMIT ?{}", params_vec.len() + 1));
-            params_vec.push(Box::new((limit + 1) as i64));
-        }
-
-        let mut stmt = conn.prepare(&sql)?;
-        let params_refs: Vec<&dyn rusqlite::types::ToSql> =
-            params_vec.iter().map(|p| p.as_ref()).collect();
-        let rows = stmt.query_map(params_refs.as_slice(), Self::map_history_entry)?;
-        let mut entries = Vec::new();
-        for row in rows {
-            entries.push(row?);
-        }
+    fn get_history_entries_with_conn(
+        conn: &Connection,
+        source: Option<&str>,
+        cursor: Option<i64>,
+        limit: Option<usize>,
+    ) -> Result<PaginatedHistory> {
+        let limit = limit.map(|limit| limit.min(100));
+        let fetch_count = limit.map_or(-1, |limit| (limit + 1) as i64);
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {ENTRY_COLUMNS} FROM transcription_history
+             WHERE (?1 IS NULL OR source = ?1) AND (?2 IS NULL OR id < ?2)
+             ORDER BY id DESC LIMIT ?3"
+        ))?;
+        let mut entries = stmt
+            .query_map(
+                params![source, cursor, fetch_count],
+                Self::map_history_entry,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
 
         let has_more = limit.is_some_and(|lim| entries.len() > lim);
         if has_more {
@@ -669,35 +716,33 @@ impl HistoryManager {
 
     #[cfg(test)]
     fn get_latest_entry_with_conn(conn: &Connection) -> Result<Option<HistoryEntry>> {
-        let mut stmt = conn.prepare(
-            "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, source,
-             post_process_requested,
-             (SELECT COUNT(*) FROM transcription_versions WHERE history_entry_id = transcription_history.id) AS version_count
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {ENTRY_COLUMNS}
              FROM transcription_history
              ORDER BY timestamp DESC
-             LIMIT 1",
-        )?;
+             LIMIT 1"
+        ))?;
 
         let entry = stmt.query_row([], Self::map_history_entry).optional()?;
 
         Ok(entry)
     }
 
-    /// Get the latest entry with non-empty transcription text.
+    /// Get the latest dictation with non-empty transcription text. Files are
+    /// left out: a long file's transcript is never the "last transcript".
     pub fn get_latest_completed_entry(&self) -> Result<Option<HistoryEntry>> {
         let conn = self.get_connection()?;
         Self::get_latest_completed_entry_with_conn(&conn)
     }
 
     fn get_latest_completed_entry_with_conn(conn: &Connection) -> Result<Option<HistoryEntry>> {
-        let mut stmt = conn.prepare(
-            "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, source,
-             (SELECT COUNT(*) FROM transcription_versions WHERE history_entry_id = transcription_history.id) AS version_count
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {ENTRY_COLUMNS}
              FROM transcription_history
-             WHERE transcription_text != ''
-             ORDER BY timestamp DESC
-             LIMIT 1",
-        )?;
+             WHERE transcription_text != '' AND source = 'voice' AND source_name IS NULL
+             ORDER BY timestamp DESC, id DESC
+             LIMIT 1"
+        ))?;
 
         let entry = stmt.query_row([], Self::map_history_entry).optional()?;
         Ok(entry)
@@ -746,11 +791,9 @@ impl HistoryManager {
     }
 
     fn get_entry_by_id_with_conn(conn: &Connection, id: i64) -> Result<Option<HistoryEntry>> {
-        let mut stmt = conn.prepare(
-            "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, source,
-             (SELECT COUNT(*) FROM transcription_versions WHERE history_entry_id = transcription_history.id) AS version_count
-             FROM transcription_history WHERE id = ?1",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {ENTRY_COLUMNS} FROM transcription_history WHERE id = ?1"
+        ))?;
 
         let entry = stmt.query_row([id], Self::map_history_entry).optional()?;
 
@@ -799,23 +842,7 @@ impl HistoryManager {
         model_name: Option<&str>,
     ) -> Result<HistoryEntry> {
         let mut conn = self.get_connection()?;
-        let timestamp = Utc::now().timestamp();
-
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO transcription_versions (history_entry_id, text, prompt, model_name, target, timestamp) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![id, text, Some(prompt), model_name, "post_processed", timestamp],
-        )?;
-        tx.execute(
-            "UPDATE transcription_history SET post_processed_text = ?1, post_process_prompt = ?2 WHERE id = ?3",
-            params![text, prompt, id],
-        )?;
-        tx.commit()?;
-
-        debug!(
-            "Saved version and updated post-processed text for entry {}",
-            id
-        );
+        Self::save_version_with_conn(&mut conn, id, text, prompt, model_name, true)?;
 
         let entry = Self::get_entry_by_id_with_conn(&conn, id)?
             .ok_or_else(|| anyhow::anyhow!("History entry {} not found after update", id))?;
@@ -839,19 +866,8 @@ impl HistoryManager {
         prompt: &str,
         model_name: Option<&str>,
     ) -> Result<HistoryEntry> {
-        let conn = self.get_connection()?;
-        let timestamp = Utc::now().timestamp();
-
-        let affected = conn.execute(
-            "INSERT INTO transcription_versions (history_entry_id, text, prompt, model_name, target, timestamp) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![id, text, Some(prompt), model_name, "post_processed", timestamp],
-        )?;
-        if affected == 0 {
-            return Err(anyhow::anyhow!(
-                "Failed to save version for history entry {}",
-                id
-            ));
-        }
+        let mut conn = self.get_connection()?;
+        Self::save_version_with_conn(&mut conn, id, text, prompt, model_name, false)?;
 
         let entry = Self::get_entry_by_id_with_conn(&conn, id)?
             .ok_or_else(|| anyhow::anyhow!("History entry {} not found after version save", id))?;
@@ -867,48 +883,35 @@ impl HistoryManager {
         Ok(entry)
     }
 
+    fn save_version_with_conn(
+        conn: &mut Connection,
+        id: i64,
+        text: &str,
+        prompt: &str,
+        model_name: Option<&str>,
+        update_entry: bool,
+    ) -> Result<()> {
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO transcription_versions (history_entry_id, text, prompt, model_name, target, timestamp)
+             VALUES (?1, ?2, ?3, ?4, 'post_processed', ?5)",
+            params![id, text, prompt, model_name, Utc::now().timestamp()],
+        )?;
+        if update_entry {
+            tx.execute(
+                "UPDATE transcription_history SET post_processed_text = ?1, post_process_prompt = ?2 WHERE id = ?3",
+                params![text, prompt, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Save a manual text edit with version tracking.
     /// `target` must be `"transcription"` or `"post_processed"`.
     pub fn update_entry_text(&self, id: i64, target: &str, new_text: &str) -> Result<HistoryEntry> {
         let mut conn = self.get_connection()?;
-        let timestamp = Utc::now().timestamp();
-
-        let tx = conn.transaction()?;
-
-        // Insert version record for undo
-        tx.execute(
-            "INSERT INTO transcription_versions (history_entry_id, text, prompt, model_name, target, timestamp) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![id, new_text, Option::<String>::None, Some("Manual edit"), target, timestamp],
-        )?;
-
-        // Update the appropriate column
-        match target {
-            "transcription" => {
-                let affected = tx.execute(
-                    "UPDATE transcription_history SET transcription_text = ?1 WHERE id = ?2",
-                    params![new_text, id],
-                )?;
-                if affected == 0 {
-                    return Err(anyhow::anyhow!("History entry {} not found", id));
-                }
-            }
-            "post_processed" => {
-                let affected = tx.execute(
-                    "UPDATE transcription_history SET post_processed_text = ?1 WHERE id = ?2",
-                    params![new_text, id],
-                )?;
-                if affected == 0 {
-                    return Err(anyhow::anyhow!("History entry {} not found", id));
-                }
-            }
-            _ => {
-                return Err(anyhow::anyhow!("Invalid target: {}", target));
-            }
-        }
-
-        tx.commit()?;
-
-        debug!("Saved manual edit for entry {} (target: {})", id, target);
+        Self::update_entry_text_with_conn(&mut conn, id, target, new_text)?;
 
         let entry = Self::get_entry_by_id_with_conn(&conn, id)?
             .ok_or_else(|| anyhow::anyhow!("History entry {} not found after edit", id))?;
@@ -922,6 +925,32 @@ impl HistoryManager {
         }
 
         Ok(entry)
+    }
+
+    fn update_entry_text_with_conn(
+        conn: &mut Connection,
+        id: i64,
+        target: &str,
+        new_text: &str,
+    ) -> Result<()> {
+        let update_sql = match target {
+            "transcription" => "UPDATE transcription_history
+                SET original_transcription_text = COALESCE(original_transcription_text, transcription_text),
+                    transcription_text = ?1 WHERE id = ?2",
+            "post_processed" => "UPDATE transcription_history SET post_processed_text = ?1 WHERE id = ?2",
+            _ => return Err(anyhow::anyhow!("Invalid target: {}", target)),
+        };
+        let tx = conn.transaction()?;
+        if tx.execute(update_sql, params![new_text, id])? == 0 {
+            return Err(anyhow::anyhow!("History entry {} not found", id));
+        }
+        tx.execute(
+            "INSERT INTO transcription_versions (history_entry_id, text, prompt, model_name, target, timestamp)
+             VALUES (?1, ?2, NULL, 'Manual edit', ?3, ?4)",
+            params![id, new_text, target, Utc::now().timestamp()],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn rename_history_entry(&self, id: i64, title: &str) -> Result<HistoryEntry> {
@@ -952,53 +981,11 @@ impl HistoryManager {
 
     /// Restore a previous version or the original transcription.
     /// If `version_id` is Some, restores that version's text and prompt.
-    /// If `version_id` is None, restores the original (sets post_processed_text to NULL).
+    /// If `version_id` is None, restores the first raw text and clears enhancement.
     /// The transcription_versions table is never modified — it's append-only history.
     pub fn restore_version(&self, entry_id: i64, version_id: Option<i64>) -> Result<HistoryEntry> {
         let conn = self.get_connection()?;
-
-        match version_id {
-            None => {
-                // Restore to original: clear post-processed text
-                let affected = conn.execute(
-                    "UPDATE transcription_history SET post_processed_text = NULL, post_process_prompt = NULL WHERE id = ?1",
-                    params![entry_id],
-                )?;
-                if affected == 0 {
-                    return Err(anyhow::anyhow!("History entry {} not found", entry_id));
-                }
-            }
-            Some(vid) => {
-                // Look up the version
-                let (text, prompt, target): (String, Option<String>, String) = conn
-                    .query_row(
-                        "SELECT text, prompt, target FROM transcription_versions WHERE id = ?1 AND history_entry_id = ?2",
-                        params![vid, entry_id],
-                        |row| Ok((row.get("text")?, row.get("prompt")?, row.get("target")?)),
-                    )
-                    .map_err(|_| anyhow::anyhow!("VERSION_NOT_FOUND"))?;
-
-                if target == "transcription" {
-                    let affected = conn.execute(
-                        "UPDATE transcription_history SET transcription_text = ?1 WHERE id = ?2",
-                        params![text, entry_id],
-                    )?;
-                    if affected == 0 {
-                        return Err(anyhow::anyhow!("History entry {} not found", entry_id));
-                    }
-                } else {
-                    let affected = conn.execute(
-                        "UPDATE transcription_history SET post_processed_text = ?1, post_process_prompt = ?2 WHERE id = ?3",
-                        params![text, prompt, entry_id],
-                    )?;
-                    if affected == 0 {
-                        return Err(anyhow::anyhow!("History entry {} not found", entry_id));
-                    }
-                }
-            }
-        }
-
-        debug!("Restored version {:?} for entry {}", version_id, entry_id);
+        Self::restore_version_with_conn(&conn, entry_id, version_id)?;
 
         let entry = Self::get_entry_by_id_with_conn(&conn, entry_id)?
             .ok_or_else(|| anyhow::anyhow!("History entry {} not found after restore", entry_id))?;
@@ -1014,11 +1001,54 @@ impl HistoryManager {
         Ok(entry)
     }
 
+    fn restore_version_with_conn(
+        conn: &Connection,
+        entry_id: i64,
+        version_id: Option<i64>,
+    ) -> Result<()> {
+        let affected = match version_id {
+            None => conn.execute(
+                "UPDATE transcription_history
+                 SET transcription_text = COALESCE(original_transcription_text, transcription_text),
+                     post_processed_text = NULL, post_process_prompt = NULL WHERE id = ?1",
+                [entry_id],
+            )?,
+            Some(version_id) => {
+                let (text, prompt, target): (String, Option<String>, String) = conn
+                    .query_row(
+                        "SELECT text, prompt, target FROM transcription_versions
+                         WHERE id = ?1 AND history_entry_id = ?2",
+                        params![version_id, entry_id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()?
+                    .ok_or_else(|| anyhow::anyhow!("VERSION_NOT_FOUND"))?;
+                if target == "transcription" {
+                    conn.execute(
+                        "UPDATE transcription_history
+                         SET original_transcription_text = COALESCE(original_transcription_text, transcription_text),
+                             transcription_text = ?1 WHERE id = ?2",
+                        params![text, entry_id],
+                    )?
+                } else {
+                    conn.execute(
+                        "UPDATE transcription_history SET post_processed_text = ?1, post_process_prompt = ?2 WHERE id = ?3",
+                        params![text, prompt, entry_id],
+                    )?
+                }
+            }
+        };
+        if affected == 0 {
+            return Err(anyhow::anyhow!("History entry {} not found", entry_id));
+        }
+        Ok(())
+    }
+
     /// Get all post-processing versions for a history entry
     pub fn get_versions(&self, history_entry_id: i64) -> Result<Vec<TranscriptionVersion>> {
         let conn = self.get_connection()?;
         let mut stmt = conn.prepare(
-            "SELECT id, history_entry_id, text, prompt, model_name, target, timestamp FROM transcription_versions WHERE history_entry_id = ?1 ORDER BY timestamp ASC",
+            "SELECT id, history_entry_id, text, prompt, model_name, target, timestamp FROM transcription_versions WHERE history_entry_id = ?1 ORDER BY timestamp ASC, id ASC",
         )?;
 
         let rows = stmt.query_map(params![history_entry_id], |row| {
@@ -1221,18 +1251,16 @@ impl HistoryManager {
             if let Some(tab) = tab {
                 if !tab.content.is_empty() {
                     if let Some(entry_id) = tab.history_entry_id {
+                        // Archive the current document as its active version,
+                        // not by overwriting the original input.
+                        let entry =
+                            self.update_entry_text(entry_id, "post_processed", &tab.content)?;
                         let conn = self.get_connection()?;
-                        conn.execute(
-                            "UPDATE transcription_history SET transcription_text = ?1 WHERE id = ?2",
-                            params![tab.content, entry_id],
-                        )?;
                         conn.execute(
                             "UPDATE document_tabs SET is_archived = 1 WHERE id = ?1",
                             params![id],
                         )?;
-
-                        let entry = Self::get_entry_by_id_with_conn(&conn, entry_id)?;
-                        return Ok(entry);
+                        return Ok(Some(entry));
                     }
 
                     let entry = self.save_text_operation(tab.content, String::new(), tab.title)?;
@@ -1257,707 +1285,491 @@ impl HistoryManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rusqlite::{params, Connection};
-    use rusqlite_migration::Migrations;
 
-    /// Create an in-memory database with all migrations applied.
-    /// This uses the same MIGRATIONS constant as production code,
-    /// ensuring tests validate the actual schema.
-    fn setup_migrated_conn() -> Connection {
-        let mut conn = Connection::open_in_memory().expect("open in-memory db");
-        conn.execute_batch("PRAGMA foreign_keys = ON;")
-            .expect("enable foreign keys");
-        let migrations = Migrations::new(MIGRATIONS.to_vec());
-        migrations.to_latest(&mut conn).expect("run migrations");
+    fn setup_conn() -> Connection {
+        let mut conn = Connection::open_in_memory().expect("open database");
+        HistoryManager::apply_migrations(&mut conn).expect("migrate database");
         conn
     }
 
-    fn insert_entry(conn: &Connection, timestamp: i64, text: &str, post_processed: Option<&str>) {
+    fn insert_entry(conn: &Connection, timestamp: i64, text: &str) -> i64 {
         conn.execute(
-            "INSERT INTO transcription_history (
-                file_name,
-                timestamp,
-                saved,
-                title,
-                transcription_text,
-                post_processed_text,
-                post_process_prompt,
-                post_process_requested,
-                source
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                format!("handy-{}.wav", timestamp),
-                timestamp,
-                false,
-                format!("Recording {}", timestamp),
-                text,
-                post_processed,
-                Option::<String>::None,
-                false,
-                "voice"
-            ],
+            "INSERT INTO transcription_history (file_name, timestamp, title, transcription_text)
+             VALUES (?1, ?2, 'Recording', ?3)",
+            params![format!("handy-{timestamp}.wav"), timestamp, text],
         )
-        .expect("insert history entry");
+        .expect("insert history");
+        conn.last_insert_rowid()
     }
 
-    #[test]
-    fn migrations_apply_cleanly() {
-        // Verifies that all migrations can be applied to a fresh database
-        let mut conn = Connection::open_in_memory().expect("open in-memory db");
-        let migrations = Migrations::new(MIGRATIONS.to_vec());
-        migrations
-            .to_latest(&mut conn)
-            .expect("migrations should apply cleanly");
-
-        let version: i32 = conn
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .expect("read user_version");
-        assert_eq!(version, MIGRATIONS.len() as i32);
+    fn entry(conn: &Connection, id: i64) -> HistoryEntry {
+        HistoryManager::get_entry_by_id_with_conn(conn, id)
+            .expect("read history")
+            .expect("history exists")
     }
 
-    #[test]
-    fn repairs_legacy_insiders_schema_without_losing_history() {
-        let conn = Connection::open_in_memory().expect("open in-memory db");
-        conn.execute_batch(
-            "
-            CREATE TABLE transcription_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                file_name TEXT NOT NULL,
-                timestamp INTEGER NOT NULL,
-                saved BOOLEAN NOT NULL DEFAULT 0,
-                title TEXT NOT NULL,
-                transcription_text TEXT NOT NULL,
-                post_processed_text TEXT,
-                post_process_prompt TEXT,
-                source TEXT NOT NULL DEFAULT 'voice'
-            );
-            CREATE TABLE transcription_versions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                history_entry_id INTEGER NOT NULL,
-                text TEXT NOT NULL,
-                prompt TEXT,
-                timestamp INTEGER NOT NULL,
-                model_name TEXT,
-                target TEXT NOT NULL DEFAULT 'post_processed',
-                FOREIGN KEY (history_entry_id) REFERENCES transcription_history(id) ON DELETE CASCADE
-            );
-            INSERT INTO transcription_history (
-                file_name,
-                timestamp,
-                saved,
-                title,
-                transcription_text,
-                post_processed_text,
-                post_process_prompt,
-                source
-            ) VALUES (
-                'handy-100.wav',
-                100,
-                0,
-                'Recording 100',
-                'raw text',
-                'processed text',
-                'clean this',
-                'voice'
-            );
-            PRAGMA user_version = 8;
-            ",
+    fn version(conn: &Connection) -> i32 {
+        conn.pragma_query_value(None, "user_version", |row| row.get(0))
+            .expect("read schema version")
+    }
+
+    fn seed_linked_history(conn: &Connection) -> i64 {
+        let id = insert_entry(conn, 100, "original input");
+        conn.execute(
+            "UPDATE transcription_history SET saved = 1, source = 'text',
+                 post_processed_text = 'active output', post_process_prompt = 'active prompt'
+             WHERE id = ?1",
+            [id],
         )
-        .expect("create legacy insiders schema");
-
-        HistoryManager::repair_legacy_insiders_schema(&conn).expect("repair schema");
-
-        assert!(HistoryManager::column_exists(
-            &conn,
-            "transcription_history",
-            "post_process_requested"
+        .expect("set history details");
+        conn.execute(
+            "INSERT INTO transcription_versions
+             (id, history_entry_id, text, prompt, model_name, target, timestamp)
+             VALUES (41, ?1, 'comparison output', 'comparison prompt', 'model', 'post_processed', 101)",
+            [id],
         )
-        .expect("check repaired column"));
+        .expect("insert comparison version");
+        conn.execute(
+            "INSERT INTO document_tabs
+             (id, title, content, created_at, updated_at, history_entry_id, auto_labeled)
+             VALUES ('tab', 'Document', 'unsaved document content', 100, 102, ?1, 1)",
+            [id],
+        )
+        .expect("insert linked document");
+        id
+    }
 
-        let version: i32 = conn
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .expect("read repaired user_version");
-        assert_eq!(version, MIGRATIONS.len() as i32);
-
-        let (count, post_process_requested): (i64, bool) = conn
+    fn assert_linked_history(conn: &Connection, id: i64) {
+        let history = entry(conn, id);
+        assert!(history.saved);
+        assert_eq!(history.source, "text");
+        assert_eq!(history.transcription_text, "original input");
+        assert_eq!(
+            history.post_processed_text.as_deref(),
+            Some("active output")
+        );
+        assert_eq!(history.version_count, 1);
+        let stored: (i64, String, String, String, String) = conn
             .query_row(
-                "SELECT COUNT(*), post_process_requested FROM transcription_history",
+                "SELECT id, text, prompt, model_name, target FROM transcription_versions
+                 WHERE history_entry_id = ?1",
+                [id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .expect("read preserved version");
+        assert_eq!(
+            stored,
+            (
+                41,
+                "comparison output".into(),
+                "comparison prompt".into(),
+                "model".into(),
+                "post_processed".into()
+            )
+        );
+        let tab: (String, i64, bool, i64, i64) = conn
+            .query_row(
+                "SELECT content, history_entry_id, auto_labeled, created_at, updated_at
+                 FROM document_tabs WHERE id = 'tab'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .expect("read preserved document");
+        assert_eq!(tab, ("unsaved document content".into(), id, true, 100, 102));
+    }
+
+    #[test]
+    fn fresh_database_reopens_with_metadata_documents_and_foreign_keys() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("history.db");
+        let mut conn = HistoryManager::open_connection(&path).expect("open database");
+        HistoryManager::apply_migrations(&mut conn).expect("migrate fresh database");
+        let id = seed_linked_history(&conn);
+        conn.execute(
+            "UPDATE transcription_history SET language = 'de', language_source = 'detected',
+                 source_name = 'meeting.mp3' WHERE id = ?1",
+            [id],
+        )
+        .expect("set metadata");
+        drop(conn);
+
+        let mut conn = HistoryManager::open_connection(&path).expect("reopen database");
+        HistoryManager::apply_migrations(&mut conn).expect("reopen migrations");
+        assert_eq!(version(&conn), 12);
+        assert_linked_history(&conn, id);
+        let history = entry(&conn, id);
+        assert_eq!(history.source_name.as_deref(), Some("meeting.mp3"));
+        assert_eq!(history.language.as_deref(), Some("de"));
+        assert_eq!(history.language_source, Some(LanguageSource::Detected));
+        conn.execute("DELETE FROM transcription_history WHERE id = ?1", [id])
+            .expect("delete parent");
+        let versions: i64 = conn
+            .query_row("SELECT COUNT(*) FROM transcription_versions", [], |row| {
+                row.get(0)
+            })
+            .expect("count versions");
+        assert_eq!(versions, 0);
+        assert!(conn.execute(
+            "INSERT INTO transcription_versions (history_entry_id, text, timestamp) VALUES (?1, 'orphan', 103)",
+            [id],
+        ).is_err());
+    }
+
+    #[test]
+    fn stable_four_keeps_import_metadata_and_saved_flags() {
+        let mut conn = Connection::open_in_memory().expect("open database");
+        Migrations::new(MIGRATIONS[..4].to_vec())
+            .to_latest(&mut conn)
+            .expect("stable schema");
+        conn.execute_batch(
+            "ALTER TABLE transcription_history ADD COLUMN source_name TEXT;
+             ALTER TABLE transcription_history ADD COLUMN language TEXT;
+             ALTER TABLE transcription_history ADD COLUMN language_source TEXT;",
+        )
+        .expect("upstream additive metadata");
+        let id = insert_entry(&conn, 100, "hallo");
+        conn.execute(
+            "UPDATE transcription_history SET saved = 1, post_process_requested = 1,
+                 source_name = 'interview.ogg', language = 'de', language_source = 'detected'
+             WHERE id = ?1",
+            [id],
+        )
+        .expect("set stable entry");
+        for _ in 0..2 {
+            HistoryManager::apply_migrations(&mut conn).expect("upgrade stable database");
+        }
+        let history = entry(&conn, id);
+        assert!(history.saved);
+        assert!(history.post_process_requested);
+        assert_eq!(history.transcription_text, "hallo");
+        assert_eq!(history.source, "voice");
+        assert_eq!(history.source_name.as_deref(), Some("interview.ogg"));
+        assert_eq!(history.language.as_deref(), Some("de"));
+        assert_eq!(history.language_source, Some(LanguageSource::Detected));
+        assert!(HistoryManager::table_exists(&conn, "document_tabs").unwrap());
+        assert_eq!(version(&conn), 12);
+    }
+
+    #[test]
+    fn insiders_twelve_preserves_versions_and_linked_tabs() {
+        let mut conn = Connection::open_in_memory().expect("open database");
+        Migrations::new(MIGRATIONS.to_vec())
+            .to_latest(&mut conn)
+            .expect("insiders schema");
+        let id = seed_linked_history(&conn);
+        for _ in 0..2 {
+            HistoryManager::apply_migrations(&mut conn).expect("upgrade insiders");
+            assert_linked_history(&conn, id);
+        }
+        assert_eq!(version(&conn), 12);
+        assert!(entry(&conn, id).language.is_none());
+    }
+
+    #[test]
+    fn legacy_and_incorrectly_stamped_schemas_create_missing_tabs() {
+        for stamped_version in [8, 12] {
+            let mut conn = Connection::open_in_memory().expect("open database");
+            // The old insiders sequence had no post_process_requested migration.
+            let legacy: Vec<M> = MIGRATIONS[..9]
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != 3)
+                .map(|(_, migration)| migration.clone())
+                .collect();
+            Migrations::new(legacy)
+                .to_latest(&mut conn)
+                .expect("legacy schema");
+            let id = insert_entry(&conn, 100, "legacy original");
+            conn.execute(
+                "INSERT INTO transcription_versions
+                 (history_entry_id, text, prompt, model_name, target, timestamp)
+                 VALUES (?1, 'legacy result', 'prompt', 'model', 'post_processed', 101)",
+                [id],
+            )
+            .expect("legacy version");
+            conn.pragma_update(None, "user_version", stamped_version)
+                .expect("legacy version marker");
+            for _ in 0..2 {
+                HistoryManager::apply_migrations(&mut conn).expect("repair and reopen legacy");
+                assert_eq!(entry(&conn, id).transcription_text, "legacy original");
+                assert_eq!(entry(&conn, id).version_count, 1);
+                assert!(!entry(&conn, id).post_process_requested);
+                assert!(
+                    HistoryManager::column_exists(&conn, "document_tabs", "history_entry_id")
+                        .unwrap()
+                );
+                assert!(
+                    HistoryManager::column_exists(&conn, "document_tabs", "auto_labeled").unwrap()
+                );
+                assert_eq!(version(&conn), 12);
+            }
+        }
+    }
+
+    #[test]
+    fn old_sqlx_tracking_and_newer_additive_schemas_remain_readable() {
+        let mut conn = Connection::open_in_memory().expect("open database");
+        Migrations::new(MIGRATIONS[..4].to_vec())
+            .to_latest(&mut conn)
+            .expect("stable schema");
+        let id = insert_entry(&conn, 100, "preserved");
+        conn.execute_batch(
+            "CREATE TABLE _sqlx_migrations (version INTEGER, success BOOLEAN);
+             INSERT INTO _sqlx_migrations VALUES (4, 1);
+             PRAGMA user_version = 0;",
+        )
+        .expect("old migration tracking");
+        HistoryManager::apply_migrations(&mut conn).expect("convert tracking");
+        assert_eq!(entry(&conn, id).transcription_text, "preserved");
+        conn.execute_batch(
+            "ALTER TABLE transcription_history ADD COLUMN future_metadata TEXT;
+             PRAGMA user_version = 15;",
+        )
+        .expect("newer additive schema");
+        HistoryManager::apply_migrations(&mut conn).expect("open newer database");
+        assert_eq!(version(&conn), 15);
+        assert_eq!(entry(&conn, id).transcription_text, "preserved");
+    }
+
+    #[test]
+    fn first_raw_edit_and_version_restore_keep_the_original() {
+        let mut conn = setup_conn();
+        let id = insert_entry(&conn, 100, "original words");
+        HistoryManager::update_entry_text_with_conn(&mut conn, id, "transcription", "first edit")
+            .expect("first raw edit");
+        HistoryManager::update_entry_text_with_conn(&mut conn, id, "transcription", "second edit")
+            .expect("second raw edit");
+        HistoryManager::save_version_with_conn(
+            &mut conn,
+            id,
+            "enhanced",
+            "prompt",
+            Some("model"),
+            true,
+        )
+        .expect("enhance");
+        HistoryManager::restore_version_with_conn(&conn, id, Some(1)).expect("restore first edit");
+        assert_eq!(entry(&conn, id).transcription_text, "first edit");
+        HistoryManager::restore_version_with_conn(&conn, id, None).expect("restore original");
+        let history = entry(&conn, id);
+        assert_eq!(history.transcription_text, "original words");
+        assert!(history.post_processed_text.is_none());
+        assert!(history.post_process_prompt.is_none());
+        assert_eq!(history.version_count, 3);
+        HistoryManager::update_entry_text_with_conn(&mut conn, id, "transcription", "third edit")
+            .expect("edit after restore");
+        HistoryManager::restore_version_with_conn(&conn, id, None).expect("restore again");
+        assert_eq!(entry(&conn, id).transcription_text, "original words");
+    }
+
+    #[test]
+    fn comparisons_do_not_replace_active_text_and_failed_edits_leave_no_versions() {
+        let mut conn = setup_conn();
+        let id = insert_entry(&conn, 100, "raw");
+        HistoryManager::save_version_with_conn(&mut conn, id, "active", "primary", Some("a"), true)
+            .expect("save primary result");
+        HistoryManager::save_version_with_conn(
+            &mut conn,
+            id,
+            "alternate",
+            "comparison",
+            Some("b"),
+            false,
+        )
+        .expect("save comparison result");
+        let history = entry(&conn, id);
+        assert_eq!(history.post_processed_text.as_deref(), Some("active"));
+        assert_eq!(history.post_process_prompt.as_deref(), Some("primary"));
+        assert_eq!(history.version_count, 2);
+        assert!(
+            HistoryManager::update_entry_text_with_conn(&mut conn, id, "invalid", "bad").is_err()
+        );
+        assert!(HistoryManager::update_entry_text_with_conn(
+            &mut conn,
+            999,
+            "transcription",
+            "bad"
+        )
+        .is_err());
+        assert!(HistoryManager::save_version_with_conn(
+            &mut conn, 999, "bad", "prompt", None, true
+        )
+        .is_err());
+        assert_eq!(entry(&conn, id).version_count, 2);
+        assert!(HistoryManager::restore_version_with_conn(&conn, 999, Some(1)).is_err());
+        assert_eq!(
+            entry(&conn, id).post_processed_text.as_deref(),
+            Some("active")
+        );
+    }
+
+    #[test]
+    fn retention_and_last_transcript_only_use_unsaved_dictations() {
+        let conn = setup_conn();
+        assert!(HistoryManager::get_latest_completed_entry_with_conn(&conn)
+            .unwrap()
+            .is_none());
+        let oldest = insert_entry(&conn, 100, "old dictation");
+        let newest = insert_entry(&conn, 200, "latest dictation");
+        let text = insert_entry(&conn, 300, "text document");
+        conn.execute(
+            "UPDATE transcription_history SET source = 'text' WHERE id = ?1",
+            [text],
+        )
+        .unwrap();
+        let file = insert_entry(&conn, 400, "imported file");
+        conn.execute(
+            "UPDATE transcription_history SET source_name = 'talk.mp3' WHERE id = ?1",
+            [file],
+        )
+        .unwrap();
+        let saved = insert_entry(&conn, 50, "saved dictation");
+        conn.execute(
+            "UPDATE transcription_history SET saved = 1 WHERE id = ?1",
+            [saved],
+        )
+        .unwrap();
+        insert_entry(&conn, 500, "");
+
+        let latest = HistoryManager::get_latest_completed_entry_with_conn(&conn)
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.id, newest);
+        let count_ids: Vec<i64> = HistoryManager::retention_entries(&conn, 1, None)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(count_ids, vec![newest, oldest]);
+        let time_ids: Vec<i64> = HistoryManager::retention_entries(&conn, 0, Some(250))
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(time_ids, vec![newest, oldest]);
+        for id in time_ids {
+            conn.execute("DELETE FROM transcription_history WHERE id = ?1", [id])
+                .unwrap();
+        }
+        for id in [text, file, saved] {
+            assert!(HistoryManager::get_entry_by_id_with_conn(&conn, id)
+                .unwrap()
+                .is_some());
+        }
+    }
+
+    #[test]
+    fn source_pagination_keeps_cursor_and_metadata() {
+        let conn = setup_conn();
+        let first = insert_entry(&conn, 100, "first");
+        let text = insert_entry(&conn, 200, "text");
+        conn.execute(
+            "UPDATE transcription_history SET source = 'text' WHERE id = ?1",
+            [text],
+        )
+        .unwrap();
+        let last = insert_entry(&conn, 300, "last");
+        conn.execute(
+            "UPDATE transcription_history SET language = 'de', language_source = 'future' WHERE id = ?1",
+            [last],
+        ).unwrap();
+        let page =
+            HistoryManager::get_history_entries_with_conn(&conn, Some("voice"), None, Some(1))
+                .unwrap();
+        assert!(page.has_more);
+        assert_eq!(page.entries[0].id, last);
+        assert_eq!(page.entries[0].language.as_deref(), Some("de"));
+        assert_eq!(page.entries[0].language_source, None);
+        let next = HistoryManager::get_history_entries_with_conn(
+            &conn,
+            Some("voice"),
+            Some(last),
+            Some(1),
+        )
+        .unwrap();
+        assert!(!next.has_more);
+        assert_eq!(next.entries[0].id, first);
+        let unlimited =
+            HistoryManager::get_history_entries_with_conn(&conn, None, Some(last), None).unwrap();
+        assert_eq!(
+            unlimited
+                .entries
+                .iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>(),
+            vec![text, first]
+        );
+    }
+
+    #[test]
+    fn file_completion_and_retry_preserve_original_metadata_versions_and_tabs() {
+        let mut conn = setup_conn();
+        let id = seed_linked_history(&conn);
+        conn.execute(
+            "UPDATE transcription_history SET transcription_text = '', source = 'voice',
+                 source_name = 'talk.ogg' WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+        let completed = HistoryManager::update_transcription_with_conn(
+            &conn,
+            id,
+            "first transcription",
+            None,
+            None,
+            Some(LanguageDecision {
+                language: Some("de".to_string()),
+                source: LanguageSource::Detected,
+            }),
+        )
+        .expect("complete imported file");
+        assert_eq!(completed.source_name.as_deref(), Some("talk.ogg"));
+        assert_eq!(completed.language_source, Some(LanguageSource::Detected));
+        assert_eq!(completed.language.as_deref(), Some("de"));
+        assert_eq!(completed.version_count, 1);
+        HistoryManager::update_entry_text_with_conn(&mut conn, id, "transcription", "corrected")
+            .expect("correct imported transcript");
+        HistoryManager::update_transcription_with_conn(
+            &conn,
+            id,
+            "retried",
+            Some("enhanced"),
+            Some("prompt"),
+            None,
+        )
+        .expect("retry imported file");
+        HistoryManager::restore_version_with_conn(&conn, id, None)
+            .expect("restore first transcript");
+        let restored = HistoryManager::get_latest_entry_with_conn(&conn)
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.transcription_text, "first transcription");
+        assert_eq!(restored.source_name.as_deref(), Some("talk.ogg"));
+        assert!(restored.saved);
+        assert_eq!(restored.version_count, 2);
+        let tab: (String, i64) = conn
+            .query_row(
+                "SELECT content, history_entry_id FROM document_tabs WHERE id = 'tab'",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .expect("read repaired history row");
-        assert_eq!(count, 1);
-        assert!(!post_process_requested);
-    }
-
-    #[test]
-    fn get_latest_entry_returns_none_when_empty() {
-        let conn = setup_migrated_conn();
-        let entry = HistoryManager::get_latest_entry_with_conn(&conn).expect("fetch latest entry");
-        assert!(entry.is_none());
-    }
-
-    #[test]
-    fn get_latest_entry_returns_newest_entry() {
-        let conn = setup_migrated_conn();
-        insert_entry(&conn, 100, "first", None);
-        insert_entry(&conn, 200, "second", Some("processed"));
-
-        let entry = HistoryManager::get_latest_entry_with_conn(&conn)
-            .expect("fetch latest entry")
-            .expect("entry exists");
-
-        assert_eq!(entry.timestamp, 200);
-        assert_eq!(entry.transcription_text, "second");
-        assert_eq!(entry.post_processed_text.as_deref(), Some("processed"));
-    }
-
-    #[test]
-    fn update_post_processed_text_updates_entry() {
-        let conn = setup_migrated_conn();
-        insert_entry(&conn, 100, "raw text", None);
-
-        // Uses the same SQL as HistoryManager::update_post_processed_text
-        conn.execute(
-            "UPDATE transcription_history SET post_processed_text = ?1, post_process_prompt = ?2 WHERE id = ?3",
-            params!["enhanced text", "clean this", 1],
-        )
-        .expect("update post processed text");
-
-        let entry = HistoryManager::get_latest_entry_with_conn(&conn)
-            .expect("fetch entry")
-            .expect("entry exists");
-
-        assert_eq!(entry.post_processed_text.as_deref(), Some("enhanced text"));
-        assert_eq!(entry.post_process_prompt.as_deref(), Some("clean this"));
-        // Original transcription text is preserved
-        assert_eq!(entry.transcription_text, "raw text");
-    }
-
-    #[test]
-    fn save_version_and_update_is_atomic() {
-        let mut conn = setup_migrated_conn();
-        insert_entry(&conn, 100, "raw text", None);
-
-        // Mirrors HistoryManager::save_version_and_update - transaction wrapping both operations
-        let tx = conn.transaction().expect("begin transaction");
-        tx.execute(
-            "INSERT INTO transcription_versions (history_entry_id, text, prompt, model_name, timestamp) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![1, "enhanced text", Some("prompt"), Option::<String>::None, 200],
-        )
-        .expect("insert version");
-        tx.execute(
-            "UPDATE transcription_history SET post_processed_text = ?1, post_process_prompt = ?2 WHERE id = ?3",
-            params!["enhanced text", "prompt", 1],
-        )
-        .expect("update entry");
-        tx.commit().expect("commit transaction");
-
-        // Verify both the version and the entry were updated
-        let entry = HistoryManager::get_latest_entry_with_conn(&conn)
-            .expect("fetch entry")
-            .expect("entry exists");
-        assert_eq!(entry.post_processed_text.as_deref(), Some("enhanced text"));
-
-        let version_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM transcription_versions WHERE history_entry_id = 1",
-                [],
-                |row| row.get(0),
-            )
-            .expect("count versions");
-        assert_eq!(version_count, 1);
-    }
-
-    #[test]
-    fn save_and_get_versions() {
-        let conn = setup_migrated_conn();
-        insert_entry(&conn, 100, "raw text", None);
-
-        conn.execute(
-            "INSERT INTO transcription_versions (history_entry_id, text, prompt, timestamp) VALUES (?1, ?2, ?3, ?4)",
-            params![1, "version 1", "prompt 1", 200],
-        )
-        .expect("insert version 1");
-
-        conn.execute(
-            "INSERT INTO transcription_versions (history_entry_id, text, prompt, timestamp) VALUES (?1, ?2, ?3, ?4)",
-            params![1, "version 2", "prompt 2", 300],
-        )
-        .expect("insert version 2");
-
-        let mut stmt = conn
-            .prepare("SELECT id, history_entry_id, text, prompt, model_name, target, timestamp FROM transcription_versions WHERE history_entry_id = ?1 ORDER BY timestamp ASC")
-            .expect("prepare query");
-
-        let versions: Vec<TranscriptionVersion> = stmt
-            .query_map(params![1], |row| {
-                Ok(TranscriptionVersion {
-                    id: row.get("id")?,
-                    history_entry_id: row.get("history_entry_id")?,
-                    text: row.get("text")?,
-                    prompt: row.get("prompt")?,
-                    model_name: row.get("model_name")?,
-                    target: row.get("target")?,
-                    timestamp: row.get("timestamp")?,
-                })
-            })
-            .expect("query versions")
-            .filter_map(|r| r.ok())
-            .collect();
-
-        assert_eq!(versions.len(), 2);
-        assert_eq!(versions[0].text, "version 1");
-        assert_eq!(versions[0].prompt.as_deref(), Some("prompt 1"));
-        assert_eq!(versions[1].text, "version 2");
-        assert_eq!(versions[1].prompt.as_deref(), Some("prompt 2"));
-        assert_eq!(versions[0].model_name, None);
-        assert_eq!(versions[1].model_name, None);
-        assert_eq!(versions[0].target, "post_processed");
-    }
-
-    #[test]
-    fn restore_to_specific_version() {
-        let conn = setup_migrated_conn();
-        insert_entry(&conn, 100, "raw text", None);
-
-        // Create two versions
-        conn.execute(
-            "INSERT INTO transcription_versions (history_entry_id, text, prompt, timestamp) VALUES (?1, ?2, ?3, ?4)",
-            params![1, "version 1 text", "prompt 1", 200],
-        )
-        .expect("insert version 1");
-        conn.execute(
-            "UPDATE transcription_history SET post_processed_text = ?1, post_process_prompt = ?2 WHERE id = ?3",
-            params!["version 1 text", "prompt 1", 1],
-        )
-        .expect("update entry for v1");
-
-        conn.execute(
-            "INSERT INTO transcription_versions (history_entry_id, text, prompt, timestamp) VALUES (?1, ?2, ?3, ?4)",
-            params![1, "version 2 text", "prompt 2", 300],
-        )
-        .expect("insert version 2");
-        conn.execute(
-            "UPDATE transcription_history SET post_processed_text = ?1, post_process_prompt = ?2 WHERE id = ?3",
-            params!["version 2 text", "prompt 2", 1],
-        )
-        .expect("update entry for v2");
-
-        // Restore to version 1 (id=1 in versions table)
-        let (v1_text, v1_prompt): (String, Option<String>) = conn
-            .query_row(
-                "SELECT text, prompt FROM transcription_versions WHERE id = 1",
-                [],
-                |row| Ok((row.get("text")?, row.get("prompt")?)),
-            )
-            .expect("get version 1");
-
-        conn.execute(
-            "UPDATE transcription_history SET post_processed_text = ?1, post_process_prompt = ?2 WHERE id = ?3",
-            params![v1_text, v1_prompt, 1],
-        )
-        .expect("restore to v1");
-
-        let entry = HistoryManager::get_latest_entry_with_conn(&conn)
-            .expect("fetch entry")
-            .expect("entry exists");
-
-        assert_eq!(entry.post_processed_text.as_deref(), Some("version 1 text"));
-        assert_eq!(entry.post_process_prompt.as_deref(), Some("prompt 1"));
-        // Original transcription preserved
-        assert_eq!(entry.transcription_text, "raw text");
-    }
-
-    #[test]
-    fn restore_to_original() {
-        let conn = setup_migrated_conn();
-        insert_entry(&conn, 100, "raw text", Some("enhanced"));
-
-        // Restore to original: set post_processed_text to NULL
-        conn.execute(
-            "UPDATE transcription_history SET post_processed_text = NULL, post_process_prompt = NULL WHERE id = ?1",
-            params![1],
-        )
-        .expect("restore to original");
-
-        let entry = HistoryManager::get_latest_entry_with_conn(&conn)
-            .expect("fetch entry")
-            .expect("entry exists");
-
-        assert!(entry.post_processed_text.is_none());
-        assert!(entry.post_process_prompt.is_none());
-        assert_eq!(entry.transcription_text, "raw text");
-    }
-
-    #[test]
-    fn versions_preserved_after_restore() {
-        let conn = setup_migrated_conn();
-        insert_entry(&conn, 100, "raw text", None);
-
-        // Create two versions
-        conn.execute(
-            "INSERT INTO transcription_versions (history_entry_id, text, prompt, timestamp) VALUES (?1, ?2, ?3, ?4)",
-            params![1, "version 1", "prompt 1", 200],
-        )
-        .expect("insert version 1");
-        conn.execute(
-            "INSERT INTO transcription_versions (history_entry_id, text, prompt, timestamp) VALUES (?1, ?2, ?3, ?4)",
-            params![1, "version 2", "prompt 2", 300],
-        )
-        .expect("insert version 2");
-
-        // Restore to original
-        conn.execute(
-            "UPDATE transcription_history SET post_processed_text = NULL, post_process_prompt = NULL WHERE id = ?1",
-            params![1],
-        )
-        .expect("restore to original");
-
-        // Versions should still be there
-        let version_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM transcription_versions WHERE history_entry_id = 1",
-                [],
-                |row| row.get(0),
-            )
-            .expect("count versions");
-        assert_eq!(version_count, 2);
-
-        // Restore to version 1 — versions still intact
-        let v1_text: String = conn
-            .query_row(
-                "SELECT text FROM transcription_versions WHERE id = 1",
-                [],
-                |row| row.get(0),
-            )
-            .expect("get v1 text");
-        conn.execute(
-            "UPDATE transcription_history SET post_processed_text = ?1 WHERE id = ?2",
-            params![v1_text, 1],
-        )
-        .expect("restore to v1");
-
-        let version_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM transcription_versions WHERE history_entry_id = 1",
-                [],
-                |row| row.get(0),
-            )
-            .expect("count versions again");
-        assert_eq!(version_count, 2);
-    }
-
-    #[test]
-    fn restore_nonexistent_version_fails() {
-        let conn = setup_migrated_conn();
-        insert_entry(&conn, 100, "raw text", None);
-
-        // Try to look up a version that doesn't exist
-        let result = conn.query_row(
-            "SELECT text, prompt FROM transcription_versions WHERE id = ?1 AND history_entry_id = ?2",
-            params![999, 1],
-            |row| Ok((row.get::<_, String>("text")?, row.get::<_, Option<String>>("prompt")?)),
-        );
-
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn update_entry_text_post_processed() {
-        let mut conn = setup_migrated_conn();
-        insert_entry(&conn, 100, "raw text", Some("enhanced text"));
-
-        let timestamp = 200i64;
-        let tx = conn.transaction().expect("begin transaction");
-        tx.execute(
-            "INSERT INTO transcription_versions (history_entry_id, text, prompt, model_name, target, timestamp) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![1, "manually edited", Option::<String>::None, Some("Manual edit"), "post_processed", timestamp],
-        )
-        .expect("insert version");
-        tx.execute(
-            "UPDATE transcription_history SET post_processed_text = ?1 WHERE id = ?2",
-            params!["manually edited", 1],
-        )
-        .expect("update entry");
-        tx.commit().expect("commit");
-
-        let entry = HistoryManager::get_latest_entry_with_conn(&conn)
-            .expect("fetch entry")
-            .expect("entry exists");
-        assert_eq!(
-            entry.post_processed_text.as_deref(),
-            Some("manually edited")
-        );
-        assert_eq!(entry.transcription_text, "raw text"); // unchanged
-
-        let version_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM transcription_versions WHERE history_entry_id = 1",
-                [],
-                |row| row.get(0),
-            )
-            .expect("count versions");
-        assert_eq!(version_count, 1);
-
-        // Check target field
-        let target: String = conn
-            .query_row(
-                "SELECT target FROM transcription_versions WHERE id = 1",
-                [],
-                |row| row.get(0),
-            )
-            .expect("get target");
-        assert_eq!(target, "post_processed");
-    }
-
-    #[test]
-    fn update_entry_text_transcription() {
-        let mut conn = setup_migrated_conn();
-        insert_entry(&conn, 100, "raw text", None);
-
-        let timestamp = 200i64;
-        let tx = conn.transaction().expect("begin transaction");
-        tx.execute(
-            "INSERT INTO transcription_versions (history_entry_id, text, prompt, model_name, target, timestamp) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![1, "corrected raw text", Option::<String>::None, Some("Manual edit"), "transcription", timestamp],
-        )
-        .expect("insert version");
-        tx.execute(
-            "UPDATE transcription_history SET transcription_text = ?1 WHERE id = ?2",
-            params!["corrected raw text", 1],
-        )
-        .expect("update entry");
-        tx.commit().expect("commit");
-
-        let entry = HistoryManager::get_latest_entry_with_conn(&conn)
-            .expect("fetch entry")
-            .expect("entry exists");
-        assert_eq!(entry.transcription_text, "corrected raw text");
-    }
-
-    #[test]
-    fn cascade_delete_removes_versions() {
-        let conn = setup_migrated_conn();
-
-        insert_entry(&conn, 100, "raw text", None);
-
-        conn.execute(
-            "INSERT INTO transcription_versions (history_entry_id, text, prompt, timestamp) VALUES (?1, ?2, ?3, ?4)",
-            params![1, "version 1", "prompt 1", 200],
-        )
-        .expect("insert version");
-
-        // Delete the parent entry
-        conn.execute("DELETE FROM transcription_history WHERE id = 1", [])
-            .expect("delete entry");
-
-        // Versions should be cascade-deleted
-        let version_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM transcription_versions WHERE history_entry_id = 1",
-                [],
-                |row| row.get(0),
-            )
-            .expect("count versions");
-        assert_eq!(version_count, 0);
-    }
-
-    fn insert_tab(conn: &Connection, id: &str, title: &str, content: &str) {
-        conn.execute(
-            "INSERT INTO document_tabs (id, title, content, created_at, updated_at, is_archived) VALUES (?1, ?2, ?3, 100, 100, 0)",
-            params![id, title, content],
-        )
-        .expect("insert tab");
-    }
-
-    #[test]
-    fn ensure_tab_history_entry_creates_entry_and_links() {
-        let conn = setup_migrated_conn();
-        insert_tab(&conn, "tab-1", "My Tab", "hello world");
-
-        let timestamp = Utc::now().timestamp();
-        let file_name = "tab-tab-1";
-
-        let tx_conn = &conn;
-        tx_conn
-            .execute(
-                "INSERT INTO transcription_history (
-                file_name, timestamp, saved, title, transcription_text,
-                post_processed_text, post_process_prompt, post_process_requested, source
-            ) VALUES (?1, ?2, 0, ?3, ?4, NULL, NULL, 0, 'text')",
-                params![file_name, timestamp, "My Tab", "hello world"],
-            )
-            .expect("insert history entry");
-
-        let entry_id = tx_conn.last_insert_rowid();
-        tx_conn
-            .execute(
-                "UPDATE document_tabs SET history_entry_id = ?1 WHERE id = ?2",
-                params![entry_id, "tab-1"],
-            )
-            .expect("link tab to entry");
-
-        let linked_id: Option<i64> = conn
-            .query_row(
-                "SELECT history_entry_id FROM document_tabs WHERE id = 'tab-1'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("read linked id");
-
-        assert_eq!(linked_id, Some(entry_id));
-
-        let source: String = conn
-            .query_row(
-                "SELECT source FROM transcription_history WHERE id = ?1",
-                params![entry_id],
-                |row| row.get(0),
-            )
-            .expect("read source");
-        assert_eq!(source, "text");
-    }
-
-    #[test]
-    fn ensure_tab_history_entry_is_idempotent() {
-        let conn = setup_migrated_conn();
-        insert_tab(&conn, "tab-2", "Tab Two", "some text");
-
-        conn.execute(
-            "INSERT INTO transcription_history (
-                file_name, timestamp, saved, title, transcription_text,
-                post_process_requested, source
-            ) VALUES ('tab-tab-2', 100, 0, 'Tab Two', 'some text', 0, 'text')",
-            [],
-        )
-        .expect("insert entry");
-        let entry_id = conn.last_insert_rowid();
-
-        conn.execute(
-            "UPDATE document_tabs SET history_entry_id = ?1 WHERE id = 'tab-2'",
-            params![entry_id],
-        )
-        .expect("link");
-
-        let existing: Option<i64> = conn
-            .query_row(
-                "SELECT history_entry_id FROM document_tabs WHERE id = 'tab-2'",
-                [],
-                |row| row.get::<_, Option<i64>>(0),
-            )
-            .expect("read");
-
-        assert_eq!(existing, Some(entry_id));
-
-        let entry_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM transcription_history WHERE source = 'text'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("count");
-        assert_eq!(entry_count, 1);
-    }
-
-    #[test]
-    fn save_tab_version_creates_version_row() {
-        let mut conn = setup_migrated_conn();
-        insert_tab(&conn, "tab-3", "Tab Three", "original");
-
-        conn.execute(
-            "INSERT INTO transcription_history (
-                file_name, timestamp, saved, title, transcription_text,
-                post_process_requested, source
-            ) VALUES ('tab-tab-3', 100, 0, 'Tab Three', 'original', 0, 'text')",
-            [],
-        )
-        .expect("insert entry");
-        let entry_id = conn.last_insert_rowid();
-
-        conn.execute(
-            "UPDATE document_tabs SET history_entry_id = ?1 WHERE id = 'tab-3'",
-            params![entry_id],
-        )
-        .expect("link");
-
-        let tx = conn.transaction().expect("begin tx");
-        tx.execute(
-            "INSERT INTO transcription_versions (history_entry_id, text, prompt, model_name, target, timestamp) VALUES (?1, ?2, ?3, ?4, 'post_processed', ?5)",
-            params![entry_id, "enhanced text", "Fix grammar", Some("gpt-4"), Utc::now().timestamp()],
-        ).expect("insert version");
-        tx.execute(
-            "UPDATE transcription_history SET post_processed_text = ?1, post_process_prompt = ?2 WHERE id = ?3",
-            params!["enhanced text", "Fix grammar", entry_id],
-        ).expect("update entry");
-        tx.commit().expect("commit");
-
-        let version_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM transcription_versions WHERE history_entry_id = ?1",
-                params![entry_id],
-                |row| row.get(0),
-            )
-            .expect("count versions");
-        assert_eq!(version_count, 1);
-
-        let post_processed: Option<String> = conn
-            .query_row(
-                "SELECT post_processed_text FROM transcription_history WHERE id = ?1",
-                params![entry_id],
-                |row| row.get(0),
-            )
-            .expect("read post_processed");
-        assert_eq!(post_processed.as_deref(), Some("enhanced text"));
-    }
-
-    #[test]
-    fn close_tab_with_linked_entry_does_not_duplicate() {
-        let conn = setup_migrated_conn();
-        insert_tab(&conn, "tab-4", "Tab Four", "my content");
-
-        conn.execute(
-            "INSERT INTO transcription_history (
-                file_name, timestamp, saved, title, transcription_text,
-                post_process_requested, source
-            ) VALUES ('tab-tab-4', 100, 0, 'Tab Four', 'initial content', 0, 'text')",
-            [],
-        )
-        .expect("insert entry");
-        let entry_id = conn.last_insert_rowid();
-
-        conn.execute(
-            "UPDATE document_tabs SET history_entry_id = ?1 WHERE id = 'tab-4'",
-            params![entry_id],
-        )
-        .expect("link");
-
-        conn.execute(
-            "UPDATE transcription_history SET transcription_text = ?1 WHERE id = ?2",
-            params!["my content", entry_id],
-        )
-        .expect("update entry text");
-        conn.execute(
-            "UPDATE document_tabs SET is_archived = 1 WHERE id = 'tab-4'",
-            [],
-        )
-        .expect("archive tab");
-
-        let total_entries: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM transcription_history WHERE source = 'text'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("count entries");
-        assert_eq!(total_entries, 1);
-
-        let updated_text: String = conn
-            .query_row(
-                "SELECT transcription_text FROM transcription_history WHERE id = ?1",
-                params![entry_id],
-                |row| row.get(0),
-            )
-            .expect("read updated text");
-        assert_eq!(updated_text, "my content");
+            .unwrap();
+        assert_eq!(tab, ("unsaved document content".to_string(), id));
     }
 }

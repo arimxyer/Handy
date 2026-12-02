@@ -46,8 +46,10 @@ export const AIPopover: React.FC<AIPopoverProps> = ({
   const providerState = useTextOpsProviderState();
   const { getSetting } = useSettings();
 
-  const aiPosition = (getSetting("text_ops_ai_position") as string) ?? "bottom_center";
-  let positionClass = POSITION_CLASSES[aiPosition] ?? POSITION_CLASSES.bottom_center;
+  const aiPosition =
+    (getSetting("text_ops_ai_position") as string) ?? "bottom_center";
+  let positionClass =
+    POSITION_CLASSES[aiPosition] ?? POSITION_CLASSES.bottom_center;
   let topStyle: number | undefined;
   if (aiPosition === "top_center" && documentAreaRef?.current) {
     const rect = documentAreaRef.current.getBoundingClientRect();
@@ -80,7 +82,7 @@ export const AIPopover: React.FC<AIPopoverProps> = ({
 
   return (
     <div
-      className={`${positionClass} w-[min(580px,calc(100%-200px))] bg-background border border-mid-gray/40 rounded-lg shadow-lg overflow-hidden z-50`}
+      className={`${positionClass} w-[min(580px,calc(100%-200px))] bg-background border border-line-strong rounded-lg shadow-lg overflow-hidden z-50`}
       style={topStyle !== undefined ? { top: topStyle } : undefined}
     >
       {/* Accept/revert bar */}
@@ -147,7 +149,7 @@ export const AIPopover: React.FC<AIPopoverProps> = ({
               key={preset.id}
               type="button"
               onClick={() => onPresetClick(preset)}
-              className="px-2 py-0.5 rounded-full bg-mid-gray/10 text-[10px] text-text/50 hover:text-text/70 cursor-pointer"
+              className="px-2 py-0.5 rounded-full bg-wash text-[10px] text-text/50 hover:text-text/70 cursor-pointer"
             >
               {preset.name}
             </button>
@@ -156,7 +158,7 @@ export const AIPopover: React.FC<AIPopoverProps> = ({
       )}
 
       {/* Model selector */}
-      <div className="border-t border-mid-gray/20 px-3 py-1.5">
+      <div className="border-t border-line px-3 py-1.5">
         <button
           type="button"
           onClick={() => setShowModelSelector((prev) => !prev)}

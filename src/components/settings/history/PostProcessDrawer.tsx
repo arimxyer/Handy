@@ -18,7 +18,7 @@ import { Input } from "@/components/ui/Input";
 import { ProviderSelect } from "../PostProcessingSettingsApi/ProviderSelect";
 import { ApiKeyField } from "../PostProcessingSettingsApi/ApiKeyField";
 import { ModelSelect } from "../PostProcessingSettingsApi/ModelSelect";
-import { BaseUrlField } from "../PostProcessingSettingsApi/BaseUrlField";
+import { CustomProviderFields } from "../PostProcessingSettingsApi/CustomProviderFields";
 import { usePostProcessProviderState } from "../PostProcessingSettingsApi/usePostProcessProviderState";
 import type { LLMPrompt } from "@/bindings";
 import type {
@@ -280,10 +280,10 @@ export const PostProcessDrawer: React.FC<PostProcessDrawerProps> = ({
   return createPortal(
     <div
       ref={drawerRef}
-      className="absolute inset-0 min-h-0 border-l border-mid-gray/20 bg-background flex flex-col overflow-hidden"
+      className="absolute inset-0 min-h-0 border-l border-line bg-background flex flex-col overflow-hidden"
     >
       {/* Header */}
-      <div className="flex items-center justify-between px-4 py-3 border-b border-mid-gray/20">
+      <div className="flex items-center justify-between px-4 py-3 border-b border-line">
         <div className="flex items-center gap-2">
           <Sparkles className="w-4 h-4 text-logo-primary" />
           <h3 className="text-sm font-semibold">
@@ -324,18 +324,13 @@ export const PostProcessDrawer: React.FC<PostProcessDrawerProps> = ({
 
         {/* Base URL (custom provider only) */}
         {isCustomProvider && !isAppleProvider && (
-          <div className="space-y-1">
-            <label className="text-xs font-semibold text-text/80">
-              {t("settings.postProcessing.api.baseUrl.title")}
-            </label>
-            <BaseUrlField
-              value={overrides.baseUrl ?? drawerProvider?.base_url ?? ""}
-              onBlur={handleBaseUrlBlur}
-              disabled={saveAsDefault && providerState.isBaseUrlUpdating}
-              placeholder={t("settings.postProcessing.api.baseUrl.placeholder")}
-              className="!min-w-0 w-full"
-            />
-          </div>
+          <CustomProviderFields
+            providerId={drawerProviderId}
+            baseUrl={overrides.baseUrl ?? drawerProvider?.base_url ?? ""}
+            onBaseUrlChange={handleBaseUrlBlur}
+            isBaseUrlUpdating={saveAsDefault && providerState.isBaseUrlUpdating}
+            compact
+          />
         )}
 
         {/* API Key (not for Apple) */}
@@ -428,7 +423,7 @@ export const PostProcessDrawer: React.FC<PostProcessDrawerProps> = ({
         </div>
 
         {/* Save as default toggle */}
-        <div className="flex items-center justify-between pt-2 border-t border-mid-gray/20">
+        <div className="flex items-center justify-between pt-2 border-t border-line">
           <div className="space-y-0.5">
             <p className="text-xs font-semibold text-text/80">
               {t("settings.history.drawer.saveAsDefault")}
@@ -446,12 +441,12 @@ export const PostProcessDrawer: React.FC<PostProcessDrawerProps> = ({
                 preserveBodyScroll(() => setSaveAsDefault(e.target.checked))
               }
             />
-            <div className="relative w-9 h-5 bg-mid-gray/20 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-logo-primary rounded-full peer peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-background-ui" />
+            <div className="relative w-9 h-5 bg-line peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-logo-primary rounded-full peer peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-background-ui" />
           </label>
         </div>
 
         {/* Compare Models */}
-        <div className="flex items-center justify-between pt-2 border-t border-mid-gray/20">
+        <div className="flex items-center justify-between pt-2 border-t border-line">
           <div className="space-y-0.5">
             <p className="text-xs font-semibold text-text/80">
               {t("settings.history.drawer.compareModels")}
@@ -469,7 +464,7 @@ export const PostProcessDrawer: React.FC<PostProcessDrawerProps> = ({
                 preserveBodyScroll(() => setCompareEnabled(e.target.checked))
               }
             />
-            <div className="relative w-9 h-5 bg-mid-gray/20 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-logo-primary rounded-full peer peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-background-ui" />
+            <div className="relative w-9 h-5 bg-line peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-logo-primary rounded-full peer peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-background-ui" />
           </label>
         </div>
 
@@ -502,7 +497,7 @@ export const PostProcessDrawer: React.FC<PostProcessDrawerProps> = ({
                     checked
                     disabled
                   />
-                  <div className="relative w-9 h-5 bg-mid-gray/20 rounded-full peer peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-background-ui opacity-60" />
+                  <div className="relative w-9 h-5 bg-line rounded-full peer peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-background-ui opacity-60" />
                 </label>
               </div>
 
@@ -510,7 +505,7 @@ export const PostProcessDrawer: React.FC<PostProcessDrawerProps> = ({
               {compareModels.map((cm) => (
                 <div
                   key={cm.id}
-                  className="flex items-center justify-between rounded-md border border-mid-gray/20 px-2.5 py-2"
+                  className="flex items-center justify-between rounded-md border border-line px-2.5 py-2"
                 >
                   <p
                     className={`text-xs truncate ${cm.enabled ? "text-text/80" : "text-text/40"}`}
@@ -530,7 +525,7 @@ export const PostProcessDrawer: React.FC<PostProcessDrawerProps> = ({
                         )
                       }
                     />
-                    <div className="relative w-9 h-5 bg-mid-gray/20 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-logo-primary rounded-full peer peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-background-ui" />
+                    <div className="relative w-9 h-5 bg-line peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-logo-primary rounded-full peer peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-background-ui" />
                   </label>
                 </div>
               ))}
@@ -543,13 +538,13 @@ export const PostProcessDrawer: React.FC<PostProcessDrawerProps> = ({
                   setNewProvider(drawerProviderId);
                   setShowAddForm(true);
                 }}
-                className="flex items-center gap-1.5 w-full justify-center rounded-md border border-dashed border-mid-gray/30 py-2 text-xs text-text/60 hover:text-text/80 hover:border-mid-gray/50 transition-colors cursor-pointer"
+                className="flex items-center gap-1.5 w-full justify-center rounded-md border border-dashed border-line-strong py-2 text-xs text-text/60 hover:text-text/80 hover:border-line-strong transition-colors cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" />
                 {t("settings.history.drawer.addModel")}
               </button>
             ) : (
-              <div className="space-y-2 rounded-md border border-mid-gray/20 p-2.5">
+              <div className="space-y-2 rounded-md border border-line p-2.5">
                 <div className="space-y-1">
                   <label className="text-[11px] font-semibold text-text/80">
                     {t("settings.history.drawer.addModelProvider")}
@@ -560,6 +555,21 @@ export const PostProcessDrawer: React.FC<PostProcessDrawerProps> = ({
                     onChange={(value) => setNewProvider(value)}
                   />
                 </div>
+                {newProvider === "custom" && (
+                  <CustomProviderFields
+                    providerId={newProvider}
+                    baseUrl={
+                      newBaseUrl ||
+                      (getSetting("post_process_providers") ?? []).find(
+                        (provider) => provider.id === newProvider,
+                      )?.base_url ||
+                      ""
+                    }
+                    onBaseUrlChange={setNewBaseUrl}
+                    isBaseUrlUpdating={false}
+                    compact
+                  />
+                )}
                 <div className="space-y-1">
                   <label className="text-[11px] font-semibold text-text/80">
                     {t("settings.history.drawer.addModelApiKey")}

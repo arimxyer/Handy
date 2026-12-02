@@ -10,12 +10,16 @@ import { useTranslation } from "react-i18next";
 import "./RecordingOverlay.css";
 import { commands, events } from "@/bindings";
 import type {
+  Notice,
   StreamPhase,
   StreamPhaseEvent,
   StreamTextEvent,
   StreamWorkKind,
 } from "@/bindings";
+import { NoticeBadgeIcon } from "@/components/icons/NoticeBadgeIcon";
 import i18n, { syncLanguageFromSettings } from "@/i18n";
+import { noticeDisplay } from "@/lib/notices";
+import type { ModelStateEvent } from "@/lib/types/events";
 import { getLanguageDirection } from "@/lib/utils/rtl";
 
 type OverlayState =
@@ -23,7 +27,12 @@ type OverlayState =
   | "streaming"
   | "transcribing"
   | "processing"
-  | "text_processing";
+  | "text_processing"
+  | "notice"
+  | "live_notice";
+
+const isNoticeState = (state: OverlayState) =>
+  state === "notice" || state === "live_notice";
 
 // Number of reactive bars in the waveform (the simple, smoothed style shared by
 // every overlay form). Mic levels arrive as 16 FFT buckets; we take the first N.
@@ -64,6 +73,17 @@ const describeOverlayElement = (element: Element | null) => {
     scrollTop: element.scrollTop,
   };
 };
+// Only call out a model load in the Live preview once it has run this long.
+// Warm loads finish in well under this (~0.2s on Apple Silicon, ~1.5s on a
+// Windows CPU backend), so the common case never flashes a loading notice while
+// the user is speaking; cold loads can take 40s+.
+const SLOW_MODEL_LOAD_MS = 2000;
+
+// Matches the delay in `hide_recording_overlay`, so a notice can fade out.
+const OVERLAY_FADE_MS = 300;
+
+// 13px padding on each side, the 16px badge and its 7px gap.
+const NOTICE_PILL_CHROME = 49;
 
 const RecordingOverlay: React.FC = () => {
   const { t } = useTranslation();
@@ -73,6 +93,17 @@ const RecordingOverlay: React.FC = () => {
   // Stay visually in an arming state until the backend processes the first
   // actual microphone sample chunk.
   const [captureReady, setCaptureReady] = useState(false);
+  // Recording starts while the model loads in the background. Say so, otherwise
+  // a cold start looks like an empty Live preview that ignores speech, then a
+  // hung "Transcribing..." spinner. Once recording stops, any in-flight load is
+  // the wait, so the working label reflects it immediately; the Live notice
+  // waits for the load to be slow so fast loads don't flash it mid-speech.
+  const [modelLoading, setModelLoading] = useState(false);
+  const [modelLoadSlow, setModelLoadSlow] = useState(false);
+  const modelLoadTimerRef = useRef<ReturnType<typeof setTimeout>>();
+  // Latched per Live session: once the loading notice has opened the panel, keep
+  // it open after the load so it doesn't collapse and reopen when text arrives.
+  const [loadNoticeShown, setLoadNoticeShown] = useState(false);
   const [levels, setLevels] = useState<number[]>(Array(WAVE_BARS).fill(0));
   const [streamText, setStreamText] = useState<StreamTextEvent>({
     committed: "",
@@ -90,6 +121,10 @@ const RecordingOverlay: React.FC = () => {
   // True once live text overflows the cap. A top overlay fades its top edge only
   // while overflowing, so the resting first line stays crisp flush under the pill.
   const [overflowing, setOverflowing] = useState(false);
+  const [notice, setNotice] = useState<Notice | null>(null);
+  const [noticeWidth, setNoticeWidth] = useState<number>();
+  const noticeProbeRef = useRef<HTMLSpanElement>(null);
+  const fadeTimerRef = useRef<ReturnType<typeof setTimeout>>();
 
   const smoothedLevelsRef = useRef<number[]>(Array(16).fill(0));
   // Live-text scroll-back: the text region "sticks" to the newest line while the
@@ -189,10 +224,20 @@ const RecordingOverlay: React.FC = () => {
     };
     const setupEventListeners = async () => {
       await registerListener(() =>
+        listen<Notice>("overlay-notice", (event) => {
+          if (disposed) return;
+          clearTimeout(fadeTimerRef.current);
+          setNotice(event.payload);
+        }),
+      );
+
+      await registerListener(() =>
         listen("show-overlay", async (event) => {
           if (disposed) return;
           const generation = ++showGeneration;
           const overlayState = event.payload as OverlayState;
+          clearTimeout(fadeTimerRef.current);
+          if (!isNoticeState(overlayState)) setNotice(null);
           postDiagnostics("show-overlay", {
             overlayState,
             eventId: event.id,
@@ -214,6 +259,7 @@ const RecordingOverlay: React.FC = () => {
             setPhase("listening");
             setWorkKind("transcribing");
             setElapsed(0);
+            setLoadNoticeShown(false);
             setSession((s) => s + 1);
           }
           setIsVisible(true);
@@ -244,6 +290,12 @@ const RecordingOverlay: React.FC = () => {
           });
           setIsVisible(false);
           setCaptureReady(false);
+          clearTimeout(fadeTimerRef.current);
+          fadeTimerRef.current = setTimeout(() => {
+            if (disposed) return;
+            setNotice(null);
+            setStreamText({ committed: "", tentative: "" });
+          }, OVERLAY_FADE_MS);
         }),
       );
 
@@ -294,6 +346,28 @@ const RecordingOverlay: React.FC = () => {
           if (payload.kind) setWorkKind(payload.kind);
         }),
       );
+      await registerListener(() =>
+        listen<ModelStateEvent>("model-state-changed", (event) => {
+          if (disposed) return;
+          const type = event.payload.event_type;
+          if (type === "loading_started") {
+            clearTimeout(modelLoadTimerRef.current);
+            setModelLoading(true);
+            setModelLoadSlow(false);
+            modelLoadTimerRef.current = setTimeout(
+              () => setModelLoadSlow(true),
+              SLOW_MODEL_LOAD_MS,
+            );
+          } else if (
+            type === "loading_completed" ||
+            type === "loading_failed"
+          ) {
+            clearTimeout(modelLoadTimerRef.current);
+            setModelLoading(false);
+            setModelLoadSlow(false);
+          }
+        }),
+      );
     };
 
     void setupEventListeners().catch((error) => {
@@ -303,6 +377,8 @@ const RecordingOverlay: React.FC = () => {
       disposed = true;
       ++showGeneration;
       for (const unlisten of unlisteners) unlisten();
+      clearTimeout(modelLoadTimerRef.current);
+      clearTimeout(fadeTimerRef.current);
     };
   }, [postDiagnostics]);
 
@@ -355,7 +431,27 @@ const RecordingOverlay: React.FC = () => {
     if (pinnedRef.current) el.scrollTop = el.scrollHeight;
   }, [streamText, isVisible, state, session, position]);
 
-  if (!isVisible) return null;
+  // `session` re-runs this when a new Live session starts mid-load (e.g. a
+  // retry during a cold load), since the reset doesn't change the other deps.
+  useEffect(() => {
+    if (modelLoadSlow && state === "streaming") setLoadNoticeShown(true);
+  }, [modelLoadSlow, state, session]);
+
+  const shownNotice = notice && isNoticeState(state) ? notice : null;
+  const noticeTitle = shownNotice
+    ? t(noticeDisplay(shownNotice.code).title)
+    : "";
+
+  // CSS can't animate to an intrinsic width, so a notice pill gets a measured one.
+  useLayoutEffect(() => {
+    const probe = noticeProbeRef.current;
+    if (!probe) return;
+    setNoticeWidth(
+      Math.ceil(probe.getBoundingClientRect().width) + NOTICE_PILL_CHROME,
+    );
+  }, [noticeTitle, isVisible]);
+
+  if (!isVisible && !shownNotice) return null;
 
   // Re-pin when the user is within ~a line of the bottom; unpin otherwise.
   const handleStreamScroll = () => {
@@ -366,6 +462,10 @@ const RecordingOverlay: React.FC = () => {
 
   const fmtTime = (s: number) =>
     `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+
+  const transcribingLabel = modelLoading
+    ? t("overlay.loadingModel")
+    : t("overlay.transcribing");
 
   // ---- Shared building blocks (one visual language for every overlay form) ----
   const waveform = (
@@ -425,25 +525,55 @@ const RecordingOverlay: React.FC = () => {
     </div>
   );
 
+  const noticeRow = (
+    <div className="sbase snotice">
+      <NoticeBadgeIcon className="nglyph" />
+      <span className="nlabel">{noticeTitle}</span>
+    </div>
+  );
+  const noticeProbe = shownNotice && (
+    <span ref={noticeProbeRef} className="nlabel nprobe" aria-hidden="true">
+      {noticeTitle}
+    </span>
+  );
+  const noticeClass = shownNotice ? `cnotice level-${shownNotice.level}` : "";
+  const dismissNotice = shownNotice
+    ? () => commands.dismissOverlayNotice()
+    : undefined;
+
   // ---- Live overlay: a pill that sculpts open into a panel ----
-  if (state === "streaming") {
+  const liveNotice = state === "live_notice" ? shownNotice : null;
+  if (state === "streaming" || liveNotice) {
     const hasText =
       streamText.committed.length > 0 || streamText.tentative.length > 0;
-    const working = phase === "working";
+    const working = !liveNotice && phase === "working";
+    // A notice keeps the transcript; with none, the panel explains the notice.
+    const noticeText =
+      liveNotice && !hasText
+        ? (noticeDisplay(liveNotice.code).explanation?.(t) ?? liveNotice.detail)
+        : null;
+    // While listening, a slow model load opens the panel with a notice where the
+    // text would be, so speech that isn't transcribing yet doesn't look ignored.
+    const loadingNotice = !liveNotice && modelLoadSlow && !working && !hasText;
     // Keep the panel open whenever there's text — even while finalizing — so the
     // transcript stays put under a working spinner instead of collapsing and
     // squishing the text mid-stream. Only fall back to the small working pill
     // when there was no text to preserve.
-    const open = hasText;
+    const open = liveNotice
+      ? hasText || !!noticeText
+      : hasText || loadingNotice || (loadNoticeShown && !working);
     const collapsed = working && !hasText;
 
     return (
       <div dir={direction} className={`ov-stage ${position}`}>
+        {noticeProbe}
         <div
           key={session}
           className={`scard ${open ? "open" : ""} ${collapsed ? "working" : ""} ${
             isVisible ? "" : "leaving"
-          }`}
+          } ${noticeClass}`}
+          style={liveNotice && !open ? { width: noticeWidth } : undefined}
+          onClick={dismissNotice}
         >
           <div className="stext">
             <div className="stext-clip">
@@ -453,25 +583,35 @@ const RecordingOverlay: React.FC = () => {
                 onScroll={handleStreamScroll}
               >
                 <p>
+                  {loadingNotice && (
+                    <span className="sloading">
+                      {t("overlay.loadingModel")}
+                    </span>
+                  )}
+                  {noticeText && <span className="ndetail">{noticeText}</span>}
                   <span className="committed">
                     {streamText.committed ? streamText.committed + " " : ""}
                   </span>
                   <span className="tentative">{streamText.tentative}</span>
                   {/* Drop the blinking caret once finalizing — it's no longer
                       capturing, and a static spinner conveys the work. */}
-                  {!working && <span className="scaret" />}
+                  {!working && !loadingNotice && !liveNotice && (
+                    <span className="scaret" />
+                  )}
                 </p>
               </div>
             </div>
           </div>
-          {working
-            ? workingRow(
-                workKind === "polishing"
-                  ? t("overlay.processing")
-                  : t("overlay.transcribing"),
-                true,
-              )
-            : listeningRow(open, true)}
+          {liveNotice
+            ? noticeRow
+            : working
+              ? workingRow(
+                  workKind === "polishing"
+                    ? t("overlay.processing")
+                    : transcribingLabel,
+                  true,
+                )
+              : listeningRow(open, true)}
         </div>
       </div>
     );
@@ -489,17 +629,24 @@ const RecordingOverlay: React.FC = () => {
       ? t("overlay.transforming")
       : state === "processing"
         ? t("overlay.processing")
-        : t("overlay.transcribing");
+        : transcribingLabel;
 
   return (
     <div
       dir={direction}
       className={`ov-stage ${position} ov-fade ${isVisible ? "show" : ""}`}
     >
+      {noticeProbe}
       <div
-        className={`scard compact ${working && isVisible ? "cworking" : ""}`}
+        className={`scard compact ${working && isVisible ? "cworking" : ""} ${noticeClass}`}
+        style={shownNotice ? { width: noticeWidth } : undefined}
+        onClick={dismissNotice}
       >
-        {working ? workingRow(workLabel, true) : listeningRow(false, true)}
+        {shownNotice
+          ? noticeRow
+          : working
+            ? workingRow(workLabel, true)
+            : listeningRow(false, true)}
       </div>
     </div>
   );

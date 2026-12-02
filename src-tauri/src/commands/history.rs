@@ -1,9 +1,10 @@
-use crate::actions::{post_process_transcription, process_transcription_output};
+use crate::actions::{post_process_transcription, PostProcessOutcome};
 use crate::managers::{
     history::{HistoryEntry, HistoryManager, PaginatedHistory, TranscriptionVersion},
-    transcription::TranscriptionManager,
+    transcription_jobs::TranscriptionJobManager,
 };
 use crate::settings::LLMPrompt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{AppHandle, State};
 
@@ -66,57 +67,42 @@ pub async fn get_audio_file_path(
 pub async fn delete_history_entry(
     _app: AppHandle,
     history_manager: State<'_, Arc<HistoryManager>>,
+    jobs: State<'_, Arc<TranscriptionJobManager>>,
     id: i64,
 ) -> Result<(), String> {
+    jobs.cancel(id);
     history_manager
         .delete_entry(id)
         .await
         .map_err(|e| e.to_string())
 }
 
+/// Queues the entry to be transcribed again with the current model. Its
+/// progress and outcome arrive as `TranscriptionJob` events.
 #[tauri::command]
 #[specta::specta]
-pub async fn retry_history_entry_transcription(
-    app: AppHandle,
-    history_manager: State<'_, Arc<HistoryManager>>,
-    transcription_manager: State<'_, Arc<TranscriptionManager>>,
-    id: i64,
+pub fn retry_history_entry_transcription(jobs: State<'_, Arc<TranscriptionJobManager>>, id: i64) {
+    jobs.retry(id);
+}
+
+/// Stops queued or running work without replacing the previous transcript.
+#[tauri::command]
+#[specta::specta]
+pub fn cancel_history_entry_transcription(jobs: State<'_, Arc<TranscriptionJobManager>>, id: i64) {
+    jobs.cancel(id);
+}
+
+/// Imports readable audio and queues its background transcription.
+#[tauri::command]
+#[specta::specta]
+pub async fn transcribe_file(
+    jobs: State<'_, Arc<TranscriptionJobManager>>,
+    path: String,
 ) -> Result<HistoryEntry, String> {
-    let entry = history_manager
-        .get_entry_by_id(id)
+    let jobs = Arc::clone(&jobs);
+    tauri::async_runtime::spawn_blocking(move || jobs.transcribe_file(PathBuf::from(path)))
         .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("History entry {} not found", id))?;
-
-    let audio_path = history_manager.get_audio_file_path(&entry.file_name);
-    let samples = crate::audio_toolkit::read_wav_samples(&audio_path)
-        .map_err(|e| format!("Failed to load audio: {}", e))?;
-
-    if samples.is_empty() {
-        return Err("Recording has no audio samples".to_string());
-    }
-
-    transcription_manager.initiate_model_load();
-
-    let tm = Arc::clone(&transcription_manager);
-    let transcription = tauri::async_runtime::spawn_blocking(move || tm.transcribe(samples))
-        .await
-        .map_err(|e| format!("Transcription task panicked: {}", e))?
-        .map_err(|e| e.to_string())?;
-
-    if transcription.is_empty() {
-        return Err("Recording contains no speech".to_string());
-    }
-
-    let processed =
-        process_transcription_output(&app, &transcription, entry.post_process_requested).await;
-    history_manager
-        .update_transcription(
-            id,
-            transcription,
-            processed.post_processed_text,
-            processed.post_process_prompt,
-        )
+        .map_err(|e| format!("Failed to read the file: {}", e))?
         .map_err(|e| e.to_string())
 }
 
@@ -277,9 +263,12 @@ pub async fn post_process_history_entry(
     }
 
     // Run post-processing with effective settings
-    let processed_text = post_process_transcription(&effective_settings, &entry.transcription_text)
-        .await
-        .ok_or_else(|| "POST_PROCESS_FAILED".to_string())?;
+    let processed_text =
+        match post_process_transcription(&effective_settings, &entry.transcription_text).await {
+            PostProcessOutcome::Done(text) => text,
+            PostProcessOutcome::Skipped => return Err("POST_PROCESS_SKIPPED".to_string()),
+            PostProcessOutcome::Failed => return Err("POST_PROCESS_FAILED".to_string()),
+        };
 
     // Determine the prompt text that was used (for version history)
     let effective_prompt_text = if let Some(ref prompt_text) = override_prompt_text {

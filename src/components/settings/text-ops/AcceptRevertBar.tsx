@@ -69,13 +69,13 @@ export const AcceptRevertBar: React.FC<AcceptRevertBarProps> = ({
         </span>
       </div>
       <div className="flex items-center gap-2">
-        <div className="inline-flex rounded-md border border-mid-gray/30 overflow-hidden">
+        <div className="inline-flex rounded-md border border-line-strong overflow-hidden">
           <button
             type="button"
             onClick={() => onModeChange("unified")}
             className={`px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
               mode === "unified"
-                ? "bg-mid-gray/15 text-text"
+                ? "bg-wash text-text"
                 : "text-text/55 hover:text-text/70"
             }`}
           >
@@ -86,7 +86,7 @@ export const AcceptRevertBar: React.FC<AcceptRevertBarProps> = ({
             onClick={() => onModeChange("split")}
             className={`px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
               mode === "split"
-                ? "bg-mid-gray/15 text-text"
+                ? "bg-wash text-text"
                 : "text-text/55 hover:text-text/70"
             }`}
           >
@@ -96,7 +96,7 @@ export const AcceptRevertBar: React.FC<AcceptRevertBarProps> = ({
         <button
           type="button"
           onClick={onRevert}
-          className="inline-flex items-center gap-1 rounded-full bg-mid-gray/10 px-2.5 py-1 text-[11px] font-medium text-text/55 hover:text-text/70 transition-colors cursor-pointer"
+          className="inline-flex items-center gap-1 rounded-full bg-wash px-2.5 py-1 text-[11px] font-medium text-text/55 hover:text-text/70 transition-colors cursor-pointer"
         >
           <Undo2 className="w-3 h-3" />
           <span>{revertLabel ?? t("textOps.editor.revert")}</span>

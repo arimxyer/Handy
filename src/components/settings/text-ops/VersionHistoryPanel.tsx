@@ -69,7 +69,7 @@ export const VersionHistoryPanel: React.FC<VersionHistoryPanelProps> = ({
 
   if (historyEntryId == null) {
     return (
-      <div className="w-80 border-l border-mid-gray/20 bg-background flex flex-col">
+      <div className="w-80 border-l border-line bg-background flex flex-col">
         <PanelHeader onClose={onClose} />
         <div className="flex-1 flex items-center justify-center px-6">
           <p className="text-sm text-text/40 text-center">
@@ -81,7 +81,7 @@ export const VersionHistoryPanel: React.FC<VersionHistoryPanelProps> = ({
   }
 
   return (
-    <div className="w-80 border-l border-mid-gray/20 bg-background flex flex-col">
+    <div className="w-80 border-l border-line bg-background flex flex-col">
       <PanelHeader onClose={onClose} />
 
       <div className="flex-1 overflow-y-auto px-4 pb-4">
@@ -138,7 +138,7 @@ export const VersionHistoryPanel: React.FC<VersionHistoryPanelProps> = ({
 const PanelHeader: React.FC<{ onClose: () => void }> = ({ onClose }) => {
   const { t } = useTranslation();
   return (
-    <div className="flex items-center justify-between px-4 py-3 border-b border-mid-gray/20">
+    <div className="flex items-center justify-between px-4 py-3 border-b border-line">
       <div className="flex items-center gap-2">
         <History className="w-3.5 h-3.5 text-text/50" />
         <span className="text-xs font-semibold text-text/70">
@@ -148,7 +148,7 @@ const PanelHeader: React.FC<{ onClose: () => void }> = ({ onClose }) => {
       <button
         type="button"
         onClick={onClose}
-        className="p-1 rounded text-text/40 hover:text-text/70 hover:bg-mid-gray/10 transition-colors cursor-pointer"
+        className="p-1 rounded text-text/40 hover:text-text/70 hover:bg-wash transition-colors cursor-pointer"
       >
         <X className="w-3.5 h-3.5" />
       </button>
@@ -158,7 +158,7 @@ const PanelHeader: React.FC<{ onClose: () => void }> = ({ onClose }) => {
 
 const VersionConnector: React.FC = () => (
   <div className="flex pl-4">
-    <div className="w-0.5 h-4 bg-mid-gray/20" />
+    <div className="w-0.5 h-4 bg-line" />
   </div>
 );
 
@@ -228,9 +228,7 @@ const VersionCard: React.FC<VersionCardProps> = ({
   return (
     <div
       className={`rounded-md border p-3 ${
-        isActive
-          ? "border-logo-primary/50 bg-logo-primary/10"
-          : "border-mid-gray/20"
+        isActive ? "border-logo-primary/50 bg-logo-primary/10" : "border-line"
       }`}
     >
       <div className="flex items-center justify-between mb-2">
@@ -248,16 +246,16 @@ const VersionCard: React.FC<VersionCardProps> = ({
             {formattedTime}
           </span>
           {isManual ? (
-            <span className="flex items-center gap-1 text-[11px] px-1.5 py-0.5 rounded bg-mid-gray/10 text-text/40 shrink-0">
+            <span className="flex items-center gap-1 text-[11px] px-1.5 py-0.5 rounded bg-wash text-text/40 shrink-0">
               <Pencil className="w-2.5 h-2.5" />
               {t("settings.history.manualEdit")}
             </span>
           ) : isAutoCheckpoint || isRecovered ? (
-            <span className="text-[11px] px-1.5 py-0.5 rounded bg-mid-gray/10 text-text/40 shrink-0">
+            <span className="text-[11px] px-1.5 py-0.5 rounded bg-wash text-text/40 shrink-0">
               {version.model_name}
             </span>
           ) : version.model_name ? (
-            <span className="text-[11px] px-1.5 py-0.5 rounded bg-mid-gray/10 text-text/40 shrink-0">
+            <span className="text-[11px] px-1.5 py-0.5 rounded bg-wash text-text/40 shrink-0">
               {version.model_name}
             </span>
           ) : null}
@@ -337,9 +335,7 @@ const OriginalCard: React.FC<OriginalCardProps> = ({
   return (
     <div
       className={`rounded-md border p-3 ${
-        isActive
-          ? "border-logo-primary/50 bg-logo-primary/10"
-          : "border-mid-gray/20"
+        isActive ? "border-logo-primary/50 bg-logo-primary/10" : "border-line"
       }`}
     >
       <div className="flex items-center justify-between mb-2">

@@ -1,12 +1,13 @@
 use crate::input::{self, EnigoState};
 #[cfg(target_os = "linux")]
 use crate::settings::TypingTool;
-use crate::settings::{get_settings, AutoSubmitKey, ClipboardHandling, PasteMethod};
+use crate::settings::{get_settings, AppSettings, AutoSubmitKey, ClipboardHandling, PasteMethod};
 use enigo::{Direction, Enigo, Key, Keyboard};
 use log::info;
 use std::process::Command;
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;
+use std::sync::{mpsc, Mutex, PoisonError};
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_clipboard_manager::ClipboardExt;
@@ -14,18 +15,36 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 #[cfg(target_os = "linux")]
 use crate::utils::{is_gnome_wayland, is_kde_wayland, is_wayland};
 
-fn with_enigo<T>(
+/// Serializes pastes: overlapping ones would restore each other's transcript as
+/// the user's clipboard. Only taken by `paste`, which never runs on the main thread.
+static PASTE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Runs `f` with the shared Enigo on the main thread (macOS TIS APIs require it)
+/// and waits for the result. Runs inline if already on the main thread, so no deadlock.
+fn with_enigo<T: Send + 'static>(
     app_handle: &AppHandle,
-    f: impl FnOnce(&mut Enigo) -> Result<T, String>,
+    f: impl FnOnce(&mut Enigo) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    let enigo_state = app_handle
-        .try_state::<EnigoState>()
-        .ok_or("Enigo state not initialized")?;
-    let mut enigo = enigo_state
-        .0
-        .lock()
-        .map_err(|e| format!("Failed to lock Enigo: {}", e))?;
-    f(&mut enigo)
+    let (tx, rx) = mpsc::sync_channel(1);
+    let app = app_handle.clone();
+    app_handle
+        .run_on_main_thread(move || {
+            let result = (|| {
+                let enigo_state = app
+                    .try_state::<EnigoState>()
+                    .ok_or("Enigo state not initialized")?;
+                let mut enigo = enigo_state
+                    .0
+                    .lock()
+                    .map_err(|e| format!("Failed to lock Enigo: {}", e))?;
+                f(&mut enigo)
+            })();
+            let _ = tx.send(result);
+        })
+        .map_err(|e| format!("Failed to run input on the main thread: {}", e))?;
+    // A dropped closure (event loop shutting down) closes the channel.
+    rx.recv()
+        .map_err(|_| "Main thread dropped the input request".to_string())?
 }
 
 /// Write text to the clipboard using the same Wayland-aware path as ordinary
@@ -42,6 +61,30 @@ pub(crate) fn write_text_to_clipboard(app_handle: &AppHandle, text: &str) -> Res
         .clipboard()
         .write_text(text)
         .map_err(|e| format!("Failed to write to clipboard: {}", e))
+}
+
+/// Copy the focused selection. Like paste, call this from a worker thread.
+pub(crate) fn copy_selection(app_handle: &AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if try_send_key_combo_linux(&KeyCombo::Copy) {
+        return Ok(());
+    }
+    with_enigo(app_handle, |enigo| {
+        #[cfg(target_os = "macos")]
+        let modifier = Key::Meta;
+        #[cfg(not(target_os = "macos"))]
+        let modifier = Key::Control;
+        enigo
+            .key(modifier, Direction::Press)
+            .map_err(|e| format!("Failed to press copy modifier: {e}"))?;
+        let result = enigo
+            .key(Key::Unicode('c'), Direction::Click)
+            .map_err(|e| format!("Failed to send copy key: {e}"));
+        let release = enigo
+            .key(modifier, Direction::Release)
+            .map_err(|e| format!("Failed to release copy modifier: {e}"));
+        result.and(release)
+    })
 }
 
 fn finish_clipboard_paste(
@@ -73,8 +116,31 @@ fn paste_via_clipboard(
         None
     };
 
+    // Shift+Insert reads PRIMARY in many terminals and the clipboard in GUI
+    // apps, so put the transcript on both. Only for Shift+Insert: Ctrl+V never
+    // reads PRIMARY, and writing it replaces the user's highlighted text.
+    #[cfg(target_os = "linux")]
+    let saved_primary = if *paste_method == PasteMethod::ShiftInsert {
+        let saved = crate::primary_selection::read();
+        match crate::primary_selection::write(text) {
+            Ok(()) => Some(saved),
+            Err(e) => {
+                log::warn!("Could not put the transcript on the primary selection: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     // Write text to clipboard first
-    write_text_to_clipboard(app_handle, text)?;
+    if let Err(e) = write_text_to_clipboard(app_handle, text) {
+        #[cfg(target_os = "linux")]
+        if let Some(saved) = saved_primary {
+            crate::primary_selection::restore(saved);
+        }
+        return Err(e);
+    }
 
     std::thread::sleep(Duration::from_millis(paste_delay_ms));
 
@@ -83,14 +149,15 @@ fn paste_via_clipboard(
     let paste_result = (|| -> Result<(), String> {
         // Send paste key combo
         #[cfg(target_os = "linux")]
-        let key_combo_sent = try_send_key_combo_linux(paste_method)?;
+        let key_combo_sent = try_send_key_combo_linux(&KeyCombo::Paste(*paste_method));
 
         #[cfg(not(target_os = "linux"))]
         let key_combo_sent = false;
 
         // Fall back to enigo if no native tool handled it
         if !key_combo_sent {
-            with_enigo(app_handle, |enigo| match paste_method {
+            let paste_method = *paste_method;
+            with_enigo(app_handle, move |enigo| match paste_method {
                 // The legacy path cannot detect a mistimed chord, so it keeps the
                 // conservative 100ms modifier hold.
                 PasteMethod::CtrlV => input::send_paste_ctrl_v(enigo, 100),
@@ -117,7 +184,18 @@ fn paste_via_clipboard(
             // Nothing was there to begin with — don't leave the transcription behind.
             let _ = clipboard.clear();
         }
+        #[cfg(target_os = "linux")]
+        if let Some(saved) = saved_primary {
+            crate::primary_selection::restore(saved);
+        }
     })
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum KeyCombo {
+    Paste(PasteMethod),
+    Copy,
 }
 
 /// A key-injection tool: display name, availability probe, sender.
@@ -125,7 +203,7 @@ fn paste_via_clipboard(
 type KeyComboTool = (
     &'static str,
     fn() -> bool,
-    fn(&PasteMethod) -> Result<(), String>,
+    fn(&KeyCombo) -> Result<(), String>,
 );
 
 /// Walks `candidates` in order and returns whether one of them sent the combo.
@@ -136,13 +214,13 @@ type KeyComboTool = (
 /// fails the paste outright; enigo remains the caller's fallback once every
 /// candidate is exhausted.
 #[cfg(target_os = "linux")]
-fn run_key_combo_chain(candidates: &[KeyComboTool], paste_method: &PasteMethod) -> bool {
+fn run_key_combo_chain(candidates: &[KeyComboTool], key_combo: &KeyCombo) -> bool {
     for (name, is_available, send_key_combo) in candidates {
         if !is_available() {
             continue;
         }
         info!("Using {} for key combo", name);
-        match send_key_combo(paste_method) {
+        match send_key_combo(key_combo) {
             Ok(()) => return true,
             Err(error) => log::warn!(
                 "{} could not send the key combo ({}); trying the next tool",
@@ -156,9 +234,9 @@ fn run_key_combo_chain(candidates: &[KeyComboTool], paste_method: &PasteMethod) 
 }
 
 /// Attempts to send a key combination using Linux-native tools.
-/// Returns `Ok(true)` if a native tool handled it, `Ok(false)` to fall back to enigo.
+/// Returns true if a native tool handled it, false to fall back to enigo.
 #[cfg(target_os = "linux")]
-fn try_send_key_combo_linux(paste_method: &PasteMethod) -> Result<bool, String> {
+fn try_send_key_combo_linux(key_combo: &KeyCombo) -> bool {
     const WTYPE: KeyComboTool = ("wtype", is_wtype_available, send_key_combo_via_wtype);
     const DOTOOL: KeyComboTool = ("dotool", is_dotool_available, send_key_combo_via_dotool);
     const YDOTOOL: KeyComboTool = ("ydotool", is_ydotool_available, send_key_combo_via_ydotool);
@@ -175,7 +253,7 @@ fn try_send_key_combo_linux(paste_method: &PasteMethod) -> Result<bool, String> 
         &[XDOTOOL, YDOTOOL]
     };
 
-    Ok(run_key_combo_chain(candidates, paste_method))
+    run_key_combo_chain(candidates, key_combo)
 }
 
 /// Attempts to type text directly using Linux-native tools.
@@ -357,6 +435,39 @@ fn classify_ydotool_key_syntax(help: &str) -> Option<YdotoolKeySyntax> {
     }
 }
 
+/// Discover only trusted Unix sockets; world-writable directories can also
+/// contain files or sockets owned by another user.
+#[cfg(target_os = "linux")]
+fn ydotool_socket() -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    if let Some(socket) = std::env::var_os("YDOTOOL_SOCKET").filter(|v| !v.is_empty()) {
+        return Some(socket.into());
+    }
+    let uid = unsafe { libc::getuid() };
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| std::path::PathBuf::from(dir).join(".ydotool_socket"))
+        .into_iter()
+        .chain([
+            std::path::PathBuf::from("/tmp/.ydotool_socket"),
+            std::path::PathBuf::from("/run/ydotoold/socket"),
+        ])
+        .find(|path| {
+            std::fs::metadata(path).is_ok_and(|metadata| {
+                metadata.file_type().is_socket() && (metadata.uid() == 0 || metadata.uid() == uid)
+            })
+        })
+}
+
+#[cfg(target_os = "linux")]
+fn ydotool_command() -> Command {
+    let mut command = Command::new("ydotool");
+    if let Some(socket) = ydotool_socket() {
+        command.env("YDOTOOL_SOCKET", socket);
+    }
+    command
+}
+
 /// Detects and caches a recognized ydotool key syntax. Unknown or failed probes are not cached,
 /// allowing a transient daemon or PATH problem to recover on a later paste attempt.
 #[cfg(target_os = "linux")]
@@ -365,7 +476,7 @@ fn detect_ydotool_key_syntax() -> YdotoolKeySyntax {
         return *syntax;
     }
 
-    match Command::new("ydotool").args(["key", "--help"]).output() {
+    match ydotool_command().args(["key", "--help"]).output() {
         Ok(output) => {
             // ydotool 0.x writes help to stderr and its exit status varies by build.
             let mut help = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -398,6 +509,19 @@ fn detect_ydotool_key_syntax() -> YdotoolKeySyntax {
     }
 }
 
+/// ydotool prints its errors, such as a missing ydotoold, on stdout rather than stderr.
+#[cfg(target_os = "linux")]
+fn ydotool_error(output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let message = [stderr.trim(), stdout.trim()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("ydotool failed ({}): {}", output.status, message)
+}
+
 /// Check if ydotool is available (uinput-based, works on both Wayland and X11)
 #[cfg(target_os = "linux")]
 fn is_ydotool_available() -> bool {
@@ -410,12 +534,14 @@ fn is_ydotool_available() -> bool {
         return false;
     }
 
-    // The client binary cannot inject input without the daemon socket.
-    Command::new("pgrep")
-        .arg("ydotoold")
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
+    // Socket discovery works when pgrep cannot see the daemon. Keep the
+    // legacy daemon check for older versions that do not use a socket.
+    ydotool_socket().is_some()
+        || Command::new("pgrep")
+            .arg("ydotoold")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
 }
 
 #[cfg(target_os = "linux")]
@@ -524,6 +650,29 @@ fn type_text_via_xdotool(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Builds the dotool stdin script that types `text`.
+///
+/// dotool reads one command per line, so each line of `text` gets its own
+/// `type` command and line breaks are sent as `key enter`, like the other
+/// typing tools do. Otherwise everything after the first newline would be run
+/// as dotool commands instead of being typed.
+#[cfg(target_os = "linux")]
+fn dotool_type_script(text: &str) -> String {
+    let mut script = String::new();
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            script.push_str("key enter\n");
+        }
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if !line.is_empty() {
+            script.push_str("type ");
+            script.push_str(line);
+            script.push('\n');
+        }
+    }
+    script
+}
+
 /// Type text directly via dotool (works on both Wayland and X11 via uinput).
 #[cfg(target_os = "linux")]
 fn type_text_via_dotool(text: &str) -> Result<(), String> {
@@ -536,8 +685,8 @@ fn type_text_via_dotool(text: &str) -> Result<(), String> {
         .map_err(|e| format!("Failed to spawn dotool: {}", e))?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        // dotool uses "type <text>" command
-        writeln!(stdin, "type {}", text)
+        stdin
+            .write_all(dotool_type_script(text).as_bytes())
             .map_err(|e| format!("Failed to write to dotool stdin: {}", e))?;
     }
 
@@ -556,7 +705,7 @@ fn type_text_via_dotool(text: &str) -> Result<(), String> {
 /// Type text directly via ydotool (uinput-based, requires ydotoold daemon).
 #[cfg(target_os = "linux")]
 fn type_text_via_ydotool(text: &str) -> Result<(), String> {
-    let output = Command::new("ydotool")
+    let output = ydotool_command()
         .arg("type")
         .arg("--")
         .arg(text)
@@ -564,8 +713,7 @@ fn type_text_via_ydotool(text: &str) -> Result<(), String> {
         .map_err(|e| format!("Failed to execute ydotool: {}", e))?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("ydotool failed: {}", stderr));
+        return Err(ydotool_error(&output));
     }
 
     Ok(())
@@ -611,18 +759,21 @@ fn write_clipboard_via_wl_copy(text: &str) -> Result<(), String> {
 
 /// Send a key combination (e.g., Ctrl+V) via wtype on Wayland.
 #[cfg(target_os = "linux")]
-fn send_key_combo_via_wtype(paste_method: &PasteMethod) -> Result<(), String> {
-    let args: Vec<&str> = match paste_method {
-        PasteMethod::CtrlV => vec!["-M", "ctrl", "-k", "v", "-m", "ctrl"],
-        PasteMethod::ShiftInsert => vec!["-M", "shift", "-k", "Insert", "-m", "shift"],
-        PasteMethod::CtrlShiftV => vec![
+fn send_key_combo_via_wtype(key_combo: &KeyCombo) -> Result<(), String> {
+    let args: &[&str] = match key_combo {
+        KeyCombo::Copy => &["-M", "ctrl", "-k", "c", "-m", "ctrl"],
+        KeyCombo::Paste(PasteMethod::CtrlV) => &["-M", "ctrl", "-k", "v", "-m", "ctrl"],
+        KeyCombo::Paste(PasteMethod::ShiftInsert) => {
+            &["-M", "shift", "-k", "Insert", "-m", "shift"]
+        }
+        KeyCombo::Paste(PasteMethod::CtrlShiftV) => &[
             "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl",
         ],
-        _ => return Err("Unsupported paste method".into()),
+        _ => return Err("Unsupported key combination".into()),
     };
 
     let output = Command::new("wtype")
-        .args(&args)
+        .args(args)
         .output()
         .map_err(|e| format!("Failed to execute wtype: {}", e))?;
 
@@ -636,14 +787,14 @@ fn send_key_combo_via_wtype(paste_method: &PasteMethod) -> Result<(), String> {
 
 /// Send a key combination (e.g., Ctrl+V) via dotool.
 #[cfg(target_os = "linux")]
-fn send_key_combo_via_dotool(paste_method: &PasteMethod) -> Result<(), String> {
-    let command;
-    match paste_method {
-        PasteMethod::CtrlV => command = "echo key ctrl+v | dotool",
-        PasteMethod::ShiftInsert => command = "echo key shift+insert | dotool",
-        PasteMethod::CtrlShiftV => command = "echo key ctrl+shift+v | dotool",
-        _ => return Err("Unsupported paste method".into()),
-    }
+fn send_key_combo_via_dotool(key_combo: &KeyCombo) -> Result<(), String> {
+    let command = match key_combo {
+        KeyCombo::Copy => "echo key ctrl+c | dotool",
+        KeyCombo::Paste(PasteMethod::CtrlV) => "echo key ctrl+v | dotool",
+        KeyCombo::Paste(PasteMethod::ShiftInsert) => "echo key shift+insert | dotool",
+        KeyCombo::Paste(PasteMethod::CtrlShiftV) => "echo key ctrl+shift+v | dotool",
+        _ => return Err("Unsupported key combination".into()),
+    };
     use std::process::Stdio;
     let status = Command::new("sh")
         .arg("-c")
@@ -661,20 +812,28 @@ fn send_key_combo_via_dotool(paste_method: &PasteMethod) -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 fn ydotool_key_args(
-    paste_method: &PasteMethod,
+    key_combo: &KeyCombo,
     syntax: YdotoolKeySyntax,
 ) -> Result<&'static [&'static str], String> {
-    let args = match (paste_method, syntax) {
-        (PasteMethod::CtrlV, YdotoolKeySyntax::Symbolic) => &["key", "ctrl+v"][..],
-        (PasteMethod::CtrlShiftV, YdotoolKeySyntax::Symbolic) => &["key", "ctrl+shift+v"][..],
-        (PasteMethod::ShiftInsert, YdotoolKeySyntax::Symbolic) => &["key", "shift+insert"][..],
-        (PasteMethod::CtrlV, YdotoolKeySyntax::RawKeycodes) => {
+    let args = match (key_combo, syntax) {
+        (KeyCombo::Copy, YdotoolKeySyntax::Symbolic) => &["key", "ctrl+c"][..],
+        (KeyCombo::Copy, YdotoolKeySyntax::RawKeycodes) => {
+            &["key", "29:1", "46:1", "46:0", "29:0"][..]
+        }
+        (KeyCombo::Paste(PasteMethod::CtrlV), YdotoolKeySyntax::Symbolic) => &["key", "ctrl+v"][..],
+        (KeyCombo::Paste(PasteMethod::CtrlShiftV), YdotoolKeySyntax::Symbolic) => {
+            &["key", "ctrl+shift+v"][..]
+        }
+        (KeyCombo::Paste(PasteMethod::ShiftInsert), YdotoolKeySyntax::Symbolic) => {
+            &["key", "shift+insert"][..]
+        }
+        (KeyCombo::Paste(PasteMethod::CtrlV), YdotoolKeySyntax::RawKeycodes) => {
             &["key", "29:1", "47:1", "47:0", "29:0"][..]
         }
-        (PasteMethod::CtrlShiftV, YdotoolKeySyntax::RawKeycodes) => {
+        (KeyCombo::Paste(PasteMethod::CtrlShiftV), YdotoolKeySyntax::RawKeycodes) => {
             &["key", "29:1", "42:1", "47:1", "47:0", "42:0", "29:0"][..]
         }
-        (PasteMethod::ShiftInsert, YdotoolKeySyntax::RawKeycodes) => {
+        (KeyCombo::Paste(PasteMethod::ShiftInsert), YdotoolKeySyntax::RawKeycodes) => {
             &["key", "42:1", "110:1", "110:0", "42:0"][..]
         }
         _ => return Err("Unsupported paste method".into()),
@@ -685,18 +844,17 @@ fn ydotool_key_args(
 
 /// Send a key combination (e.g., Ctrl+V) via ydotool (requires ydotoold daemon).
 #[cfg(target_os = "linux")]
-fn send_key_combo_via_ydotool(paste_method: &PasteMethod) -> Result<(), String> {
+fn send_key_combo_via_ydotool(key_combo: &KeyCombo) -> Result<(), String> {
     let syntax = detect_ydotool_key_syntax();
-    let args = ydotool_key_args(paste_method, syntax)?;
+    let args = ydotool_key_args(key_combo, syntax)?;
 
-    let output = Command::new("ydotool")
+    let output = ydotool_command()
         .args(args)
         .output()
         .map_err(|e| format!("Failed to execute ydotool: {}", e))?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("ydotool failed: {}", stderr));
+        return Err(ydotool_error(&output));
     }
 
     Ok(())
@@ -704,12 +862,13 @@ fn send_key_combo_via_ydotool(paste_method: &PasteMethod) -> Result<(), String> 
 
 /// Send a key combination (e.g., Ctrl+V) via xdotool on X11.
 #[cfg(target_os = "linux")]
-fn send_key_combo_via_xdotool(paste_method: &PasteMethod) -> Result<(), String> {
-    let key_combo = match paste_method {
-        PasteMethod::CtrlV => "ctrl+v",
-        PasteMethod::CtrlShiftV => "ctrl+shift+v",
-        PasteMethod::ShiftInsert => "shift+Insert",
-        _ => return Err("Unsupported paste method".into()),
+fn send_key_combo_via_xdotool(key_combo: &KeyCombo) -> Result<(), String> {
+    let key_combo = match key_combo {
+        KeyCombo::Copy => "ctrl+c",
+        KeyCombo::Paste(PasteMethod::CtrlV) => "ctrl+v",
+        KeyCombo::Paste(PasteMethod::CtrlShiftV) => "ctrl+shift+v",
+        KeyCombo::Paste(PasteMethod::ShiftInsert) => "shift+Insert",
+        _ => return Err("Unsupported key combination".into()),
     };
 
     let output = Command::new("xdotool")
@@ -771,7 +930,10 @@ fn paste_direct(
         info!("Falling back to enigo for direct text input");
     }
 
-    with_enigo(app_handle, |enigo| input::paste_text_direct(enigo, text))
+    let text = text.to_string();
+    with_enigo(app_handle, move |enigo| {
+        input::paste_text_direct(enigo, &text)
+    })
 }
 
 pub(crate) fn send_return_key(enigo: &mut Enigo, key_type: AutoSubmitKey) -> Result<(), String> {
@@ -821,8 +983,51 @@ fn should_send_auto_submit(auto_submit: bool, paste_method: PasteMethod) -> bool
     auto_submit && paste_method != PasteMethod::None
 }
 
-pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
+/// What [`paste`] did with the text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasteOutcome {
+    Pasted,
+    /// The focused window takes no input from Handy, so nothing arrived.
+    Blocked,
+}
+
+/// Whether `paste_method` works by sending keystrokes to the focused window.
+fn sends_keys(paste_method: PasteMethod) -> bool {
+    match paste_method {
+        PasteMethod::Direct
+        | PasteMethod::CtrlV
+        | PasteMethod::CtrlShiftV
+        | PasteMethod::ShiftInsert => true,
+        PasteMethod::None | PasteMethod::ExternalScript => false,
+    }
+}
+
+/// Pastes `text` into the focused app. Call from a worker thread, never the main
+/// thread: it sleeps between steps (input injection hops via `with_enigo`).
+pub fn paste(text: String, app_handle: AppHandle) -> Result<PasteOutcome, String> {
+    let _paste = PASTE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let settings = get_settings(&app_handle);
+
+    // Windows drops the keystrokes Handy sends to an elevated window and may
+    // not say so, so ask before pasting instead of trusting the result. The
+    // paste still runs as usual; only what Handy reports changes.
+    let blocked =
+        sends_keys(settings.paste_method) && crate::utils::foreground_window_is_elevated();
+    let result = paste_as_configured(text, app_handle, settings);
+    if !blocked {
+        return result.map(|()| PasteOutcome::Pasted);
+    }
+    if let Err(e) = result {
+        log::warn!("Paste into an elevated window failed: {e}");
+    }
+    Ok(PasteOutcome::Blocked)
+}
+
+fn paste_as_configured(
+    text: String,
+    app_handle: AppHandle,
+    settings: AppSettings,
+) -> Result<(), String> {
     let paste_method = settings.paste_method;
     let paste_delay_ms = settings.paste_delay_ms;
     let paste_delay_after_ms = settings.paste_delay_after_ms;
@@ -860,15 +1065,22 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
             // the legacy path untouched.
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             if settings.reliable_paste {
-                let reliable_result = with_enigo(&app_handle, |enigo| {
+                // Runs entirely on the main thread, as it requires.
+                let (text, app) = (text.clone(), app_handle.clone());
+                let (auto_submit, auto_submit_key, clipboard_handling) = (
+                    settings.auto_submit,
+                    settings.auto_submit_key,
+                    settings.clipboard_handling,
+                );
+                let reliable_result = with_enigo(&app_handle, move |enigo| {
                     crate::paste_tx::try_reliable_paste(
                         &text,
-                        &app_handle,
+                        &app,
                         &paste_method,
                         enigo,
-                        settings.auto_submit,
-                        settings.auto_submit_key,
-                        settings.clipboard_handling,
+                        auto_submit,
+                        auto_submit_key,
+                        clipboard_handling,
                     )
                 });
                 match reliable_result {
@@ -898,8 +1110,9 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
 
     if should_send_auto_submit(settings.auto_submit, paste_method) {
         std::thread::sleep(Duration::from_millis(50));
-        if let Err(error) = with_enigo(&app_handle, |enigo| {
-            send_return_key(enigo, settings.auto_submit_key)
+        let auto_submit_key = settings.auto_submit_key;
+        if let Err(error) = with_enigo(&app_handle, move |enigo| {
+            send_return_key(enigo, auto_submit_key)
         }) {
             log::warn!("Paste succeeded, but auto-submit failed: {error}");
         }
@@ -970,17 +1183,17 @@ e.g. 28:1 28:0 means pressing on the Enter button on a standard US keyboard.
         false
     }
     #[cfg(target_os = "linux")]
-    fn fails_first(_: &PasteMethod) -> Result<(), String> {
+    fn fails_first(_: &KeyCombo) -> Result<(), String> {
         chain_probe::record(1);
         Err("simulated runtime failure".into())
     }
     #[cfg(target_os = "linux")]
-    fn succeeds_second(_: &PasteMethod) -> Result<(), String> {
+    fn succeeds_second(_: &KeyCombo) -> Result<(), String> {
         chain_probe::record(2);
         Ok(())
     }
     #[cfg(target_os = "linux")]
-    fn must_not_run(_: &PasteMethod) -> Result<(), String> {
+    fn must_not_run(_: &KeyCombo) -> Result<(), String> {
         chain_probe::record(99);
         Ok(())
     }
@@ -996,7 +1209,10 @@ e.g. 28:1 28:0 means pressing on the Enter button on a standard US keyboard.
             ("second", always_available, succeeds_second),
         ];
 
-        assert!(run_key_combo_chain(candidates, &PasteMethod::CtrlV));
+        assert!(run_key_combo_chain(
+            candidates,
+            &KeyCombo::Paste(PasteMethod::CtrlV)
+        ));
         assert_eq!(chain_probe::sends(), 2);
         assert_eq!(chain_probe::last(), 2);
     }
@@ -1012,7 +1228,10 @@ e.g. 28:1 28:0 means pressing on the Enter button on a standard US keyboard.
             ("available", always_available, succeeds_second),
         ];
 
-        assert!(run_key_combo_chain(candidates, &PasteMethod::CtrlV));
+        assert!(run_key_combo_chain(
+            candidates,
+            &KeyCombo::Paste(PasteMethod::CtrlV)
+        ));
         assert_eq!(chain_probe::sends(), 1);
         assert_eq!(chain_probe::last(), 2);
     }
@@ -1028,7 +1247,10 @@ e.g. 28:1 28:0 means pressing on the Enter button on a standard US keyboard.
             ("missing", never_available, must_not_run),
         ];
 
-        assert!(!run_key_combo_chain(candidates, &PasteMethod::CtrlV));
+        assert!(!run_key_combo_chain(
+            candidates,
+            &KeyCombo::Paste(PasteMethod::CtrlV)
+        ));
         assert_eq!(chain_probe::sends(), 1);
     }
 
@@ -1063,15 +1285,27 @@ e.g. 28:1 28:0 means pressing on the Enter button on a standard US keyboard.
     #[test]
     fn generates_symbolic_ydotool_arguments_for_all_paste_methods() {
         assert_eq!(
-            ydotool_key_args(&PasteMethod::CtrlV, YdotoolKeySyntax::Symbolic).unwrap(),
+            ydotool_key_args(
+                &KeyCombo::Paste(PasteMethod::CtrlV),
+                YdotoolKeySyntax::Symbolic
+            )
+            .unwrap(),
             ["key", "ctrl+v"]
         );
         assert_eq!(
-            ydotool_key_args(&PasteMethod::CtrlShiftV, YdotoolKeySyntax::Symbolic).unwrap(),
+            ydotool_key_args(
+                &KeyCombo::Paste(PasteMethod::CtrlShiftV),
+                YdotoolKeySyntax::Symbolic
+            )
+            .unwrap(),
             ["key", "ctrl+shift+v"]
         );
         assert_eq!(
-            ydotool_key_args(&PasteMethod::ShiftInsert, YdotoolKeySyntax::Symbolic).unwrap(),
+            ydotool_key_args(
+                &KeyCombo::Paste(PasteMethod::ShiftInsert),
+                YdotoolKeySyntax::Symbolic
+            )
+            .unwrap(),
             ["key", "shift+insert"]
         );
     }
@@ -1080,16 +1314,59 @@ e.g. 28:1 28:0 means pressing on the Enter button on a standard US keyboard.
     #[test]
     fn generates_raw_ydotool_arguments_for_all_paste_methods() {
         assert_eq!(
-            ydotool_key_args(&PasteMethod::CtrlV, YdotoolKeySyntax::RawKeycodes).unwrap(),
+            ydotool_key_args(
+                &KeyCombo::Paste(PasteMethod::CtrlV),
+                YdotoolKeySyntax::RawKeycodes
+            )
+            .unwrap(),
             ["key", "29:1", "47:1", "47:0", "29:0"]
         );
         assert_eq!(
-            ydotool_key_args(&PasteMethod::CtrlShiftV, YdotoolKeySyntax::RawKeycodes).unwrap(),
+            ydotool_key_args(
+                &KeyCombo::Paste(PasteMethod::CtrlShiftV),
+                YdotoolKeySyntax::RawKeycodes
+            )
+            .unwrap(),
             ["key", "29:1", "42:1", "47:1", "47:0", "42:0", "29:0"]
         );
         assert_eq!(
-            ydotool_key_args(&PasteMethod::ShiftInsert, YdotoolKeySyntax::RawKeycodes).unwrap(),
+            ydotool_key_args(
+                &KeyCombo::Paste(PasteMethod::ShiftInsert),
+                YdotoolKeySyntax::RawKeycodes
+            )
+            .unwrap(),
             ["key", "42:1", "110:1", "110:0", "42:0"]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn copy_uses_the_detected_ydotool_key_syntax() {
+        assert_eq!(
+            ydotool_key_args(&KeyCombo::Copy, YdotoolKeySyntax::Symbolic).unwrap(),
+            ["key", "ctrl+c"]
+        );
+        assert_eq!(
+            ydotool_key_args(&KeyCombo::Copy, YdotoolKeySyntax::RawKeycodes).unwrap(),
+            ["key", "29:1", "46:1", "46:0", "29:0"]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dotool_script_types_single_line_text_unchanged() {
+        assert_eq!(dotool_type_script("hello world"), "type hello world\n");
+        assert_eq!(dotool_type_script(" indented"), "type  indented\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dotool_script_does_not_run_lines_of_text_as_commands() {
+        // dotool reads one command per line; text after a line break must still
+        // be typed, not executed as `key`/`click` commands.
+        assert_eq!(
+            dotool_type_script("first line\nkey super+l\r\nclick left\n"),
+            "type first line\nkey enter\ntype key super+l\nkey enter\ntype click left\nkey enter\n"
         );
     }
 

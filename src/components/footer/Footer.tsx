@@ -7,8 +7,14 @@ import ModelSelector from "../model-selector";
 import UpdateChecker from "../update-checker";
 import { AboutSettings } from "../settings/about/AboutSettings";
 import { getForkVersionLabel } from "@/forkVersion";
+import NoticeChip from "./NoticeChip";
+import TranscriptionStatus from "./TranscriptionStatus";
 
-const Footer: React.FC = () => {
+interface FooterProps {
+  onShowHistory: () => void;
+}
+
+const Footer: React.FC<FooterProps> = ({ onShowHistory }) => {
   const { t } = useTranslation();
   const [version, setVersion] = useState("");
   const [showAbout, setShowAbout] = useState(false);
@@ -42,26 +48,30 @@ const Footer: React.FC = () => {
 
   return (
     <>
-      <div className="w-full border-t border-mid-gray/20 pt-3">
-        <div className="flex justify-between items-center text-xs px-4 pb-3 text-text/60">
+      <div className="w-full border-t border-line pt-3">
+        <div className="flex justify-between items-center text-xs px-4 pb-3 text-ink-2">
           <div className="flex items-center gap-4">
             <ModelSelector />
             <button
               type="button"
               onClick={() => setShowAbout(true)}
-              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-text/70 transition-colors hover:bg-mid-gray/10 hover:text-text cursor-pointer"
+              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-ink-2 transition-colors hover:bg-wash hover:text-text cursor-pointer"
               title={t("sidebar.about")}
             >
               <Info className="h-3.5 w-3.5" />
               <span>{t("sidebar.about")}</span>
             </button>
+            <TranscriptionStatus onShowHistory={onShowHistory} />
           </div>
 
-          {/* Update Status */}
-          <div className="flex items-center gap-1">
-            <UpdateChecker />
-            <span>•</span>
-            <span title={`Handy v${version}`}>{getForkVersionLabel()}</span>
+          <div className="flex items-center gap-3">
+            {/* Update Status */}
+            <div className="flex items-center gap-1">
+              <UpdateChecker />
+              <span>•</span>
+              <span title={`Handy v${version}`}>{getForkVersionLabel()}</span>
+            </div>
+            <NoticeChip />
           </div>
         </div>
       </div>
@@ -75,13 +85,13 @@ const Footer: React.FC = () => {
           onMouseDown={() => setShowAbout(false)}
         >
           <div
-            className="relative max-h-[86vh] w-full max-w-3xl overflow-y-auto rounded-lg border border-mid-gray/20 bg-background p-4 shadow-xl"
+            className="relative max-h-[86vh] w-full max-w-3xl overflow-y-auto rounded-lg border border-line bg-background p-4 shadow-xl"
             onMouseDown={(event) => event.stopPropagation()}
           >
             <button
               type="button"
               onClick={() => setShowAbout(false)}
-              className="absolute end-3 top-3 rounded-md p-1 text-text/50 transition-colors hover:bg-mid-gray/10 hover:text-text cursor-pointer"
+              className="absolute end-3 top-3 rounded-md p-1 text-ink-3 transition-colors hover:bg-wash hover:text-text cursor-pointer"
               aria-label={t("common.close")}
             >
               <X className="h-4 w-4" />

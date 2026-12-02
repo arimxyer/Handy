@@ -6,8 +6,15 @@ import { useDocumentStore } from "@/stores/documentStore";
 
 export const TabBar: React.FC = () => {
   const { t } = useTranslation();
-  const { tabs, tabOrder, activeTabId, setActiveTab, closeTab, createTab, renameTab } =
-    useDocumentStore();
+  const {
+    tabs,
+    tabOrder,
+    activeTabId,
+    setActiveTab,
+    closeTab,
+    createTab,
+    renameTab,
+  } = useDocumentStore();
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
@@ -28,7 +35,10 @@ export const TabBar: React.FC = () => {
         const tab = state.tabs[editingTabId];
         if (!tab || tab.autoLabeled) return state;
         return {
-          tabs: { ...state.tabs, [editingTabId]: { ...tab, autoLabeled: true } },
+          tabs: {
+            ...state.tabs,
+            [editingTabId]: { ...tab, autoLabeled: true },
+          },
         };
       });
       commands.markTabAutoLabeled(editingTabId).catch(() => {});
@@ -38,7 +48,7 @@ export const TabBar: React.FC = () => {
   }, [editingTabId, editTitle, renameTab]);
 
   return (
-    <div className="flex items-center w-full border-b border-mid-gray/20 overflow-x-auto">
+    <div className="flex items-center w-full border-b border-line overflow-x-auto">
       {tabOrder.map((tabId) => {
         const tab = tabs[tabId];
         if (!tab) return null;
@@ -55,10 +65,10 @@ export const TabBar: React.FC = () => {
             onKeyDown={(e) => {
               if (e.key === "Enter" && !isEditing) setActiveTab(tabId);
             }}
-            className={`flex items-center gap-1.5 px-4 py-2 text-xs font-medium border-r border-mid-gray/20 shrink-0 cursor-pointer transition-colors ${
+            className={`flex items-center gap-1.5 px-4 py-2 text-xs font-medium border-r border-line shrink-0 cursor-pointer transition-colors ${
               isActive
                 ? "bg-background text-text"
-                : "bg-mid-gray/5 text-text/50 hover:text-text/70"
+                : "bg-wash text-text/50 hover:text-text/70"
             }`}
           >
             {isEditing ? (
@@ -96,7 +106,7 @@ export const TabBar: React.FC = () => {
                   closeTab(tabId);
                 }
               }}
-              className={`rounded p-0.5 transition-colors hover:bg-mid-gray/20 ${
+              className={`rounded p-0.5 transition-colors hover:bg-line ${
                 isActive ? "text-text/40" : "text-text/25"
               }`}
             >

@@ -32,7 +32,7 @@ import { ResetButton } from "../../ui/ResetButton";
 import { ProviderSelect } from "../PostProcessingSettingsApi/ProviderSelect";
 import { ApiKeyField } from "../PostProcessingSettingsApi/ApiKeyField";
 import { ModelSelect } from "../PostProcessingSettingsApi/ModelSelect";
-import { BaseUrlField } from "../PostProcessingSettingsApi/BaseUrlField";
+import { CustomProviderFields } from "../PostProcessingSettingsApi/CustomProviderFields";
 import { useInsightsProviderState } from "./useInsightsProviderState";
 import { formatDateTime, formatDate } from "@/utils/dateFormat";
 import { toast } from "sonner";
@@ -84,7 +84,7 @@ const SEVERITY_STYLES: Record<string, { badge: string; bar: string }> = {
   },
   low: {
     badge: "bg-emerald-500/15 text-emerald-400 border border-emerald-500/20",
-    bar: "bg-background border-b border-mid-gray/15",
+    bar: "bg-background border-b border-line",
   },
 };
 
@@ -302,25 +302,12 @@ export const InsightsSettings: React.FC = () => {
         </SettingContainer>
 
         {providerState.isCustomProvider && !providerState.isAppleProvider && (
-          <SettingContainer
-            title={t("settings.postProcessing.api.baseUrl.title")}
-            description={t("settings.postProcessing.api.baseUrl.description")}
-            descriptionMode="tooltip"
-            layout="horizontal"
-            grouped={true}
-          >
-            <div className="flex items-center gap-2">
-              <BaseUrlField
-                value={providerState.baseUrl}
-                onBlur={providerState.handleBaseUrlChange}
-                placeholder={t(
-                  "settings.postProcessing.api.baseUrl.placeholder",
-                )}
-                disabled={providerState.isBaseUrlUpdating}
-                className="min-w-[380px]"
-              />
-            </div>
-          </SettingContainer>
+          <CustomProviderFields
+            providerId={providerState.selectedProviderId}
+            baseUrl={providerState.baseUrl}
+            onBaseUrlChange={providerState.handleBaseUrlChange}
+            isBaseUrlUpdating={providerState.isBaseUrlUpdating}
+          />
         )}
 
         {!providerState.isAppleProvider && (
@@ -447,7 +434,7 @@ export const InsightsSettings: React.FC = () => {
       {/* Loading animation */}
       {isAnalyzing && (
         <div className="px-4">
-          <div className="p-4 rounded-lg border border-mid-gray/20 bg-background">
+          <div className="p-4 rounded-lg border border-line bg-background">
             <div className="flex items-center gap-3">
               <div className="flex gap-1">
                 <div className="w-2 h-2 rounded-full bg-logo-primary animate-bounce [animation-delay:0ms]" />
@@ -474,7 +461,7 @@ export const InsightsSettings: React.FC = () => {
         <SettingsGroup title={t("settings.insights.results.title")}>
           {/* History selector — only shown when there are multiple results */}
           {insightsHistory.length > 1 && (
-            <div className="px-4 py-3 border-b border-mid-gray/20">
+            <div className="px-4 py-3 border-b border-line">
               <div className="flex items-center gap-2">
                 <label className="text-xs text-text/50 shrink-0">
                   {t("settings.insights.history.label")}
@@ -500,7 +487,7 @@ export const InsightsSettings: React.FC = () => {
           )}
 
           {/* Actions + metadata badges */}
-          <div className="px-4 py-3 border-b border-mid-gray/20">
+          <div className="px-4 py-3 border-b border-line">
             <div className="flex items-center gap-2 mb-3">
               <Button
                 onClick={handleCreatePrompt}
@@ -548,7 +535,7 @@ export const InsightsSettings: React.FC = () => {
 
           {/* Enhance prompt preview */}
           {enhancePreview !== null && (
-            <div className="px-4 py-3 border-b border-mid-gray/20 space-y-2">
+            <div className="px-4 py-3 border-b border-line space-y-2">
               <p className="text-xs font-medium text-text/70">
                 {t("settings.insights.actions.enhancePreviewTitle")}
               </p>
@@ -556,7 +543,7 @@ export const InsightsSettings: React.FC = () => {
                 value={enhancePreview}
                 onChange={(e) => setEnhancePreview(e.target.value)}
                 rows={10}
-                className="w-full rounded-md border border-mid-gray/20 bg-background px-3 py-2 text-xs text-text/80 font-mono resize-y"
+                className="w-full rounded-md border border-line bg-background px-3 py-2 text-xs text-text/80 font-mono resize-y"
               />
               <div className="flex items-center gap-2">
                 <Button
@@ -624,7 +611,7 @@ function MetadataBadge({
   value: string;
 }) {
   return (
-    <span className="inline-flex items-center gap-1.5 rounded-full bg-mid-gray/10 px-2.5 py-1 text-[11px]">
+    <span className="inline-flex items-center gap-1.5 rounded-full bg-wash px-2.5 py-1 text-[11px]">
       <Icon className="w-3 h-3 text-text/40" />
       <span className="text-text/50">{label}:</span>
       <span className="text-text/70 font-medium">{value}</span>
@@ -655,7 +642,7 @@ function SectionCard({
   };
 
   return (
-    <div className="rounded-lg border border-mid-gray/20 overflow-hidden">
+    <div className="rounded-lg border border-line overflow-hidden">
       {/* Header bar */}
       <div className={`flex items-center gap-2 px-3 py-2.5 ${styles.bar}`}>
         <Icon className="w-4 h-4 text-text/60 shrink-0" />
@@ -698,13 +685,9 @@ function SectionCard({
             <div className="space-y-2 pl-1">
               {section.patterns.map((pattern, pi) => {
                 const freqStyle =
-                  FREQUENCY_STYLES[pattern.frequency] ??
-                  "bg-mid-gray/10 text-text/50";
+                  FREQUENCY_STYLES[pattern.frequency] ?? "bg-wash text-text/50";
                 return (
-                  <div
-                    key={pi}
-                    className="rounded-md bg-mid-gray/5 p-2 space-y-1"
-                  >
+                  <div key={pi} className="rounded-md bg-wash p-2 space-y-1">
                     <div className="flex items-center gap-2">
                       <span className="text-xs text-text/80 font-medium flex-1">
                         {pattern.pattern}
@@ -737,7 +720,7 @@ function SectionCard({
 
       {/* Prompt suggestion */}
       {section.prompt_suggestion && (
-        <div className="px-3 py-2.5 border-t border-mid-gray/10 bg-logo-primary/5">
+        <div className="px-3 py-2.5 border-t border-line bg-logo-primary/5">
           <div className="flex items-start gap-2">
             <Lightbulb className="w-3.5 h-3.5 mt-0.5 text-logo-primary shrink-0" />
             <div className="flex-1 min-w-0">
@@ -788,7 +771,7 @@ function FreeformResults({ analysis }: { analysis: string }) {
       elements.push(
         <div
           key={`section-${sectionKey++}`}
-          className="rounded-lg border border-mid-gray/20 overflow-hidden p-3 space-y-1.5"
+          className="rounded-lg border border-line overflow-hidden p-3 space-y-1.5"
         >
           {currentSection}
         </div>,

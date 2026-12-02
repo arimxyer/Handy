@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 import { Dropdown, SettingContainer, SettingsGroup } from "@/components/ui";
 import { ToggleSwitch } from "../../ui/ToggleSwitch";
 
-import { BaseUrlField } from "../PostProcessingSettingsApi/BaseUrlField";
+import { CustomProviderFields } from "../PostProcessingSettingsApi/CustomProviderFields";
 import { ApiKeyField } from "../PostProcessingSettingsApi/ApiKeyField";
 import { ProviderSelect } from "../PostProcessingSettingsApi/ProviderSelect";
 import { ModelSelect } from "../PostProcessingSettingsApi/ModelSelect";
@@ -135,9 +135,7 @@ export const TextSettingsPage: React.FC = () => {
               <ResetButton
                 onClick={state.handleRefreshModels}
                 disabled={state.isFetchingModels}
-                ariaLabel={t(
-                  "settings.postProcessing.api.model.refreshModels",
-                )}
+                ariaLabel={t("settings.postProcessing.api.model.refreshModels")}
                 className="flex h-10 w-10 shrink-0 items-center justify-center"
               >
                 <RefreshCcw
@@ -150,28 +148,13 @@ export const TextSettingsPage: React.FC = () => {
 
         {!state.isAppleProvider && (
           <>
-            {state.selectedProvider?.id === "custom" && (
-              <SettingContainer
-                title={t("settings.postProcessing.api.baseUrl.title")}
-                description={t(
-                  "settings.postProcessing.api.baseUrl.description",
-                )}
-                descriptionMode="tooltip"
-                layout="horizontal"
-                grouped={true}
-              >
-                <div className="flex items-center gap-2">
-                  <BaseUrlField
-                    value={state.baseUrl}
-                    onBlur={state.handleBaseUrlChange}
-                    placeholder={t(
-                      "settings.postProcessing.api.baseUrl.placeholder",
-                    )}
-                    disabled={state.isBaseUrlUpdating}
-                    className="min-w-[380px]"
-                  />
-                </div>
-              </SettingContainer>
+            {state.isCustomProvider && (
+              <CustomProviderFields
+                providerId={state.selectedProviderId}
+                baseUrl={state.baseUrl}
+                onBaseUrlChange={state.handleBaseUrlChange}
+                isBaseUrlUpdating={state.isBaseUrlUpdating}
+              />
             )}
 
             <SettingContainer
@@ -347,7 +330,9 @@ export const TextSettingsPage: React.FC = () => {
           grouped={true}
         />
         <ToggleSwitch
-          checked={(getSetting("text_ops_auto_label_enabled") as boolean) ?? false}
+          checked={
+            (getSetting("text_ops_auto_label_enabled") as boolean) ?? false
+          }
           onChange={(enabled) =>
             updateSetting("text_ops_auto_label_enabled", enabled)
           }

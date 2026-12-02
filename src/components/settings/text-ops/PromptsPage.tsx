@@ -103,7 +103,7 @@ export const PromptsPage: React.FC = () => {
     <div className="max-w-3xl w-full mx-auto space-y-6">
       <div className="space-y-2">
         <div className="px-4 flex items-center justify-between gap-3">
-          <h2 className="text-xs font-medium text-mid-gray uppercase tracking-wide">
+          <h2 className="text-xs font-medium text-ink-3 uppercase tracking-wide">
             {t("textOps.prompts.libraryTitle")}
           </h2>
           <Button
@@ -122,12 +122,12 @@ export const PromptsPage: React.FC = () => {
       {/* Built-in presets */}
       <div className="space-y-2">
         <div className="px-4">
-          <h3 className="text-xs font-medium text-mid-gray uppercase tracking-wide">
+          <h3 className="text-xs font-medium text-ink-3 uppercase tracking-wide">
             {t("textOps.prompts.builtInGroup")}
           </h3>
         </div>
-        <div className="bg-background border border-mid-gray/20 rounded-lg overflow-hidden">
-          <div className="divide-y divide-mid-gray/20">
+        <div className="bg-background border border-line rounded-lg overflow-hidden">
+          <div className="divide-y divide-line">
             {presets.map((prompt) => (
               <div
                 key={prompt.id}
@@ -153,11 +153,11 @@ export const PromptsPage: React.FC = () => {
       {/* Custom prompts */}
       <div className="space-y-2">
         <div className="px-4">
-          <h3 className="text-xs font-medium text-mid-gray uppercase tracking-wide">
+          <h3 className="text-xs font-medium text-ink-3 uppercase tracking-wide">
             {t("textOps.prompts.customGroup")}
           </h3>
         </div>
-        <div className="bg-background border border-mid-gray/20 rounded-lg overflow-hidden">
+        <div className="bg-background border border-line rounded-lg overflow-hidden">
           {isCreating && (
             <PromptEditor
               mode="create"
@@ -175,7 +175,7 @@ export const PromptsPage: React.FC = () => {
               {t("textOps.prompts.createFirst")}
             </div>
           ) : (
-            <div className="divide-y divide-mid-gray/20">
+            <div className="divide-y divide-line">
               {customPrompts.map((prompt) => {
                 const isEditing = editingId === prompt.id;
                 const isDeleting = pendingDeleteId === prompt.id;
@@ -208,7 +208,7 @@ export const PromptsPage: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => startEdit(prompt.id)}
-                          className="p-1 rounded text-text/50 hover:text-text hover:bg-mid-gray/10 transition-colors cursor-pointer"
+                          className="p-1 rounded text-text/50 hover:text-text hover:bg-wash transition-colors cursor-pointer"
                           title={t("textOps.prompts.editPrompt")}
                         >
                           <Pencil className="w-3.5 h-3.5" />
@@ -219,7 +219,7 @@ export const PromptsPage: React.FC = () => {
                           className={`p-1 rounded transition-colors cursor-pointer ${
                             isDeleting
                               ? "bg-red-500/10 text-red-500"
-                              : "text-text/50 hover:text-text hover:bg-mid-gray/10"
+                              : "text-text/50 hover:text-text hover:bg-wash"
                           }`}
                           title={
                             isDeleting

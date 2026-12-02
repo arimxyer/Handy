@@ -1,6 +1,5 @@
-use crate::actions::post_process_transcription;
 use crate::managers::history::HistoryManager;
-use crate::settings::{get_settings, write_settings, LLMPrompt};
+use crate::settings::{get_settings, write_settings};
 use log::debug;
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -159,19 +158,18 @@ pub async fn analyze_speech_patterns(
         return Err("NO_HISTORY_ENTRIES".to_string());
     }
 
-    // Scope based on settings — collect both texts and timestamps
-    let scoped_entries: Vec<_> = if settings.insights_use_all_history {
-        entries
-            .iter()
-            .filter(|e| !e.transcription_text.trim().is_empty())
-            .collect()
+    // Imported audio and text operations are not dictation samples.
+    let limit = if settings.insights_use_all_history {
+        usize::MAX
     } else {
-        entries
-            .iter()
-            .take(settings.insights_entry_count as usize)
-            .filter(|e| !e.transcription_text.trim().is_empty())
-            .collect()
+        settings.insights_entry_count as usize
     };
+    let scoped_entries: Vec<_> = entries
+        .iter()
+        .filter(|e| e.source == "voice" && e.source_name.is_none())
+        .filter(|e| !e.transcription_text.trim().is_empty())
+        .take(limit)
+        .collect();
 
     if scoped_entries.is_empty() {
         return Err("NO_TRANSCRIPTION_TEXTS".to_string());
@@ -238,104 +236,54 @@ pub async fn analyze_speech_patterns(
             .unwrap_or_default()
     };
 
-    // Check if provider supports structured output
-    let provider = effective_settings.active_post_process_provider().cloned();
-
-    let supports_structured = provider
-        .as_ref()
-        .map(|p| p.supports_structured_output)
-        .unwrap_or(false);
-
-    let (analysis, sections) = if supports_structured {
-        // Structured path: use JSON schema enforcement
-        debug!(
-            "Insights: using structured output path for provider '{}'",
-            insights_provider_id
-        );
-
-        let provider_ref = provider.as_ref().ok_or("No provider configured")?;
-        let api_key = effective_settings
-            .post_process_api_keys
-            .get(&insights_provider_id)
-            .cloned()
-            .unwrap_or_default();
-
-        let system_prompt = build_structured_system_prompt();
-        let user_content = build_structured_user_content(&texts);
-        let json_schema = build_insights_json_schema();
-        match crate::llm_client::send_chat_completion_with_schema(
-            provider_ref,
-            api_key,
-            &effective_model,
-            user_content,
-            Some(system_prompt),
-            Some(json_schema),
-            true,
-        )
-        .await
-        {
-            Ok(Some(content)) => {
-                // Try to parse as structured output
-                match serde_json::from_str::<InsightsStructuredOutput>(&content) {
-                    Ok(parsed) => {
-                        debug!(
-                            "Insights: parsed {} structured sections",
-                            parsed.sections.len()
-                        );
-                        (content.clone(), Some(parsed.sections))
-                    }
-                    Err(e) => {
-                        debug!("Insights: structured parse failed ({}), using raw text", e);
-                        (content, None)
-                    }
+    let provider = effective_settings
+        .active_post_process_provider()
+        .ok_or("No provider configured")?;
+    let api_key = effective_settings
+        .post_process_api_keys
+        .get(&insights_provider_id)
+        .cloned()
+        .unwrap_or_default();
+    let (analysis, sections) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        if provider.supports_structured_output {
+            let response = crate::llm_client::send_chat_completion_with_schema(
+                provider,
+                api_key.clone(),
+                &effective_model,
+                build_structured_user_content(&texts),
+                Some(build_structured_system_prompt()),
+                Some(build_insights_json_schema()),
+                true,
+            )
+            .await;
+            match response {
+                Ok(Some(content)) if !content.trim().is_empty() => {
+                    let sections = serde_json::from_str::<InsightsStructuredOutput>(&content)
+                        .map(|parsed| parsed.sections)
+                        .ok();
+                    return Ok((content, sections));
                 }
-            }
-            Ok(None) => {
-                return Err("INSIGHTS_ANALYSIS_FAILED".to_string());
-            }
-            Err(e) => {
-                debug!(
-                    "Insights: structured output request failed ({}), falling back to freeform",
-                    e
-                );
-                // Fall through to freeform path
-                let analysis_prompt = build_freeform_prompt(&texts);
-                let synthetic_id = "__insights_analysis__".to_string();
-                effective_settings.post_process_prompts.push(LLMPrompt {
-                    id: synthetic_id.clone(),
-                    name: "Insights Analysis".to_string(),
-                    prompt: "${output}".to_string(),
-                });
-                effective_settings.post_process_selected_prompt_id = Some(synthetic_id);
-
-                let text = post_process_transcription(&effective_settings, &analysis_prompt)
-                    .await
-                    .ok_or_else(|| "INSIGHTS_ANALYSIS_FAILED".to_string())?;
-                (text, None)
+                Ok(_) => return Err("INSIGHTS_ANALYSIS_FAILED".to_string()),
+                Err(e) if e.starts_with("Response was truncated") => return Err(e),
+                Err(e) => debug!("Insights structured request failed: {}", e),
             }
         }
-    } else {
-        // Freeform path: use existing post_process_transcription pipeline
-        debug!(
-            "Insights: using freeform output path for provider '{}'",
-            insights_provider_id
-        );
-
-        let analysis_prompt = build_freeform_prompt(&texts);
-        let synthetic_id = "__insights_analysis__".to_string();
-
-        effective_settings.post_process_prompts.push(LLMPrompt {
-            id: synthetic_id.clone(),
-            name: "Insights Analysis".to_string(),
-            prompt: "${output}".to_string(),
-        });
-        effective_settings.post_process_selected_prompt_id = Some(synthetic_id);
-
-        let text = post_process_transcription(&effective_settings, &analysis_prompt)
-            .await
-            .ok_or_else(|| "INSIGHTS_ANALYSIS_FAILED".to_string())?;
-        (text, None)
-    };
+        let content = crate::llm_client::send_chat_completion_with_schema(
+            provider,
+            api_key,
+            &effective_model,
+            build_structured_user_content(&texts),
+            Some(build_structured_system_prompt()),
+            None,
+            true,
+        )
+        .await?
+        .filter(|text| !text.trim().is_empty())
+        .ok_or_else(|| "INSIGHTS_ANALYSIS_FAILED".to_string())?;
+        Ok((content, None))
+    })
+    .await
+    .map_err(|_| "INSIGHTS_ANALYSIS_TIMED_OUT".to_string())??;
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -379,20 +327,18 @@ pub async fn estimate_insights_tokens(
         .map_err(|e| e.to_string())?;
     let entries = page.entries;
 
-    let texts: Vec<String> = if settings.insights_use_all_history {
-        entries
-            .iter()
-            .filter(|e| !e.transcription_text.trim().is_empty())
-            .map(|e| e.transcription_text.clone())
-            .collect()
+    let limit = if settings.insights_use_all_history {
+        usize::MAX
     } else {
-        entries
-            .iter()
-            .take(settings.insights_entry_count as usize)
-            .filter(|e| !e.transcription_text.trim().is_empty())
-            .map(|e| e.transcription_text.clone())
-            .collect()
+        settings.insights_entry_count as usize
     };
+    let texts: Vec<String> = entries
+        .iter()
+        .filter(|e| e.source == "voice" && e.source_name.is_none())
+        .filter(|e| !e.transcription_text.trim().is_empty())
+        .take(limit)
+        .map(|e| e.transcription_text.clone())
+        .collect();
 
     if texts.is_empty() {
         return Ok(0);

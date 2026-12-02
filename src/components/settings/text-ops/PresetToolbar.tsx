@@ -155,7 +155,7 @@ export const PresetToolbar: React.FC<PresetToolbarProps> = ({
               data-measure="preset"
               type="button"
               tabIndex={-1}
-              className="px-2.5 py-1.5 rounded-md bg-mid-gray/10 border border-mid-gray/10 text-xs font-medium text-text shrink-0"
+              className="px-2.5 py-1.5 rounded-md bg-wash border border-line text-xs font-medium text-text shrink-0"
             >
               {preset.name}
             </button>
@@ -166,7 +166,7 @@ export const PresetToolbar: React.FC<PresetToolbarProps> = ({
           data-measure="more"
           type="button"
           tabIndex={-1}
-          className="px-2.5 py-1.5 rounded-md bg-mid-gray/10 border border-mid-gray/10 text-xs font-medium text-text shrink-0 flex items-center gap-1"
+          className="px-2.5 py-1.5 rounded-md bg-wash border border-line text-xs font-medium text-text shrink-0 flex items-center gap-1"
         >
           <span>{t("textOps.editor.morePresets")}</span>
           <ChevronDown className="w-3 h-3" />
@@ -175,7 +175,7 @@ export const PresetToolbar: React.FC<PresetToolbarProps> = ({
 
       <div
         ref={containerRef}
-        className="flex items-center w-full px-8 py-2 gap-1.5 border-b border-mid-gray/20"
+        className="flex items-center w-full px-8 py-2 gap-1.5 border-b border-line"
       >
         {visiblePresets.map((preset) => (
           <button
@@ -183,7 +183,7 @@ export const PresetToolbar: React.FC<PresetToolbarProps> = ({
             type="button"
             onClick={() => onPresetClick(preset)}
             disabled={disabled}
-            className="px-2.5 py-1.5 rounded-md bg-mid-gray/10 border border-mid-gray/10 text-xs font-medium text-text hover:bg-mid-gray/15 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
+            className="px-2.5 py-1.5 rounded-md bg-wash border border-line text-xs font-medium text-text hover:bg-wash transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
           >
             {preset.name}
           </button>
@@ -194,7 +194,7 @@ export const PresetToolbar: React.FC<PresetToolbarProps> = ({
             type="button"
             onClick={() => setMenuOpen((prev) => !prev)}
             disabled={disabled}
-            className="px-2.5 py-1.5 rounded-md bg-mid-gray/10 border border-mid-gray/10 text-xs font-medium text-text hover:bg-mid-gray/15 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shrink-0 flex items-center gap-1"
+            className="px-2.5 py-1.5 rounded-md bg-wash border border-line text-xs font-medium text-text hover:bg-wash transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shrink-0 flex items-center gap-1"
           >
             <span>{t("textOps.editor.morePresets")}</span>
             <ChevronDown className="w-3 h-3" />
@@ -205,7 +205,7 @@ export const PresetToolbar: React.FC<PresetToolbarProps> = ({
       {menuOpen && menuPos && (
         <div
           ref={menuRef}
-          className="fixed bg-background border border-mid-gray/40 rounded-lg shadow-lg z-50 p-1 flex flex-col gap-0.5 min-w-[160px] max-h-80 overflow-y-auto"
+          className="fixed bg-background border border-line-strong rounded-lg shadow-lg z-50 p-1 flex flex-col gap-0.5 min-w-[160px] max-h-80 overflow-y-auto"
           style={{ top: menuPos.top, left: menuPos.left }}
         >
           {overflowPresets.map((preset) => (
@@ -217,7 +217,7 @@ export const PresetToolbar: React.FC<PresetToolbarProps> = ({
                 setMenuOpen(false);
               }}
               disabled={disabled}
-              className="text-left px-2.5 py-1.5 rounded-md text-xs font-medium text-text hover:bg-mid-gray/15 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
+              className="text-left px-2.5 py-1.5 rounded-md text-xs font-medium text-text hover:bg-wash transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
             >
               {preset.name}
             </button>

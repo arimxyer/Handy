@@ -19,7 +19,6 @@ import {
   AdvancedSettings,
   HistorySettings,
   InsightsSettings,
-  DebugSettings,
   PostProcessingSettings,
   ModelsSettings,
   TextEditorPage,
@@ -41,7 +40,8 @@ interface IconProps {
 interface SectionConfig {
   labelKey: string;
   icon: React.ComponentType<IconProps>;
-  component: React.ComponentType;
+  /** `null` when App renders the section itself (Debug, with its handlers). */
+  component: React.ComponentType | null;
   enabled: (settings: any) => boolean;
   mode: "voice" | "text" | "both";
 }
@@ -94,7 +94,7 @@ export const SECTIONS_CONFIG = {
   debug: {
     labelKey: "sidebar.debug",
     icon: FlaskConical,
-    component: DebugSettings,
+    component: null,
     enabled: (settings) => settings?.debug_mode ?? false,
     mode: "both",
   },
@@ -146,14 +146,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
     .map(([id, config]) => ({ id: id as SidebarSection, ...config }));
 
   return (
-    <div className="flex flex-col w-40 h-full border-e border-mid-gray/20 items-center px-2">
+    <div className="flex flex-col w-40 h-full border-e border-line items-center px-2">
       <HandyTextLogo width={120} className="m-4" />
-      <div className="flex gap-1 w-full p-1 rounded-lg bg-mid-gray/10 mb-2">
+      <div className="flex gap-1 w-full p-1 rounded-lg bg-wash mb-2">
         <button
           className={`flex-1 flex items-center justify-center rounded-md p-1.5 transition-colors ${
             appMode === "voice"
               ? "bg-logo-primary/80"
-              : "hover:bg-mid-gray/20 opacity-85"
+              : "hover:bg-line opacity-85"
           }`}
           onClick={() => onModeChange("voice")}
           title={t("sidebar.voice")}
@@ -164,7 +164,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           className={`flex-1 flex items-center justify-center rounded-md p-1.5 transition-colors ${
             appMode === "text"
               ? "bg-logo-primary/80"
-              : "hover:bg-mid-gray/20 opacity-85"
+              : "hover:bg-line opacity-85"
           }`}
           onClick={() => onModeChange("text")}
           title={t("sidebar.text")}
@@ -172,7 +172,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <Type size={16} />
         </button>
       </div>
-      <div className="flex flex-col w-full items-center gap-1 pt-2 border-t border-mid-gray/20">
+      <div className="flex flex-col w-full items-center gap-1 pt-2 border-t border-line">
         {availableSections.map((section) => {
           const Icon = section.icon;
           const isActive = activeSection === section.id;
@@ -183,7 +183,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               className={`flex gap-2 items-center p-2 w-full rounded-lg cursor-pointer transition-colors ${
                 isActive
                   ? "bg-logo-primary/80"
-                  : "hover:bg-mid-gray/20 hover:opacity-100 opacity-85"
+                  : "hover:bg-line hover:opacity-100 opacity-85"
               }`}
               onClick={() => onSectionChange(section.id)}
             >

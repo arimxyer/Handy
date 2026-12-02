@@ -1,3 +1,4 @@
+use crate::actions::{process_text_operation, TextOperationSession};
 use crate::managers::history::{DocumentTab, HistoryEntry, HistoryManager};
 use crate::picker::TextOpsPendingText;
 use crate::settings::{get_settings, write_settings, LLMPrompt, TextOpsOutputBehavior};
@@ -66,49 +67,7 @@ async fn process_text_with_prompt_impl(
 ) -> Result<String, String> {
     let settings = get_settings(&app);
 
-    let provider = settings
-        .active_text_ops_provider()
-        .ok_or_else(|| "No active text ops provider configured".to_string())?
-        .clone();
-
-    let model = settings
-        .text_ops_models
-        .get(&provider.id)
-        .cloned()
-        .unwrap_or_default();
-
-    if model.is_empty() {
-        return Err("No model selected for text operations provider".to_string());
-    }
-
-    let api_key = settings
-        .post_process_api_keys
-        .get(&provider.id)
-        .cloned()
-        .unwrap_or_default();
-
-    let system_prompt = prompt.replace("${output}", "").trim().to_string();
-    let result = crate::llm_client::send_chat_completion_with_schema(
-        &provider,
-        api_key,
-        &model,
-        text.clone(),
-        Some(system_prompt),
-        None,
-        true,
-    )
-    .await
-    .map_err(|e| {
-        crate::overlay::hide_recording_overlay(&app);
-        crate::tray::set_tray_state(&app, crate::tray::TrayIconState::Idle);
-        e
-    })?;
-
-    let result_text = result.ok_or_else(|| {
-        crate::overlay::hide_recording_overlay(&app);
-        crate::tray::set_tray_state(&app, crate::tray::TrayIconState::Idle);
-        "No content returned from provider".to_string()
-    })?;
+    let result_text = process_text_operation(settings, &text, prompt).await?;
 
     if !skip_history_save {
         if let Err(e) = history_manager.save_text_operation(text, result_text.clone(), prompt_name)
@@ -286,107 +245,26 @@ pub async fn execute_picker_prompt(
     let text = pending_text.ok_or_else(|| "No pending text for picker".to_string())?;
 
     let settings = get_settings(&app);
-
-    let provider = settings
-        .active_text_ops_provider()
-        .ok_or_else(|| "No active text ops provider configured".to_string())?
-        .clone();
-
-    let model = settings
-        .text_ops_models
-        .get(&provider.id)
-        .cloned()
-        .unwrap_or_default();
-
-    if model.is_empty() {
-        return Err("No model selected for text operations provider".to_string());
-    }
-
-    let api_key = settings
-        .post_process_api_keys
-        .get(&provider.id)
-        .cloned()
-        .unwrap_or_default();
-
     let prompt = settings
         .text_ops_prompts
         .iter()
         .find(|p| p.id == prompt_id)
         .ok_or_else(|| format!("Prompt with id '{}' not found", prompt_id))?;
-
     let prompt_name = prompt.name.clone();
-    let system_prompt = prompt.prompt.replace("${output}", "").trim().to_string();
-    // Show processing overlay
-    crate::overlay::show_text_processing_overlay(&app);
-    crate::tray::set_tray_state(&app, crate::tray::TrayIconState::Transcribing);
-
-    let result = crate::llm_client::send_chat_completion_with_schema(
-        &provider,
-        api_key,
-        &model,
-        text.clone(),
-        Some(system_prompt),
-        None,
-        true,
-    )
-    .await?;
-
-    let result_text = result.ok_or_else(|| "No content returned from provider".to_string())?;
-
-    log::info!(
-        "Picker text ops: LLM returned {} chars, output behavior: {:?}",
-        result_text.len(),
-        settings.text_ops_output_behavior
-    );
-
-    // Save to history
+    let prompt_text = prompt.prompt.clone();
+    let output_behavior = settings.text_ops_output_behavior;
+    let session = TextOperationSession::start(&app)?;
+    let result_text = session
+        .complete(process_text_operation(settings, &text, prompt_text))
+        .await
+        .ok_or_else(|| "Text operation cancelled".to_string())??;
+    if !session.is_current() {
+        return Err("Text operation cancelled".to_string());
+    }
     if let Err(e) = history_manager.save_text_operation(text, result_text.clone(), prompt_name) {
         log::error!("Failed to save text operation to history: {}", e);
     }
-
-    // Output based on behavior setting
-    match settings.text_ops_output_behavior {
-        TextOpsOutputBehavior::CopyToClipboard => {
-            use tauri_plugin_clipboard_manager::ClipboardExt;
-            #[cfg(target_os = "linux")]
-            if crate::utils::is_wayland() {
-                let status = std::process::Command::new("wl-copy")
-                    .arg("--")
-                    .arg(&result_text)
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
-                if status.map(|s| s.success()).unwrap_or(false) {
-                    log::info!("Picker text ops: result copied to clipboard via wl-copy");
-                } else {
-                    let _ = app.clipboard().write_text(&result_text);
-                }
-            } else {
-                let _ = app.clipboard().write_text(&result_text);
-            }
-            #[cfg(not(target_os = "linux"))]
-            let _ = app.clipboard().write_text(&result_text);
-
-            crate::overlay::hide_recording_overlay(&app);
-            crate::tray::set_tray_state(&app, crate::tray::TrayIconState::Idle);
-        }
-        TextOpsOutputBehavior::ReplaceSelection => {
-            let ah = app.clone();
-            app.run_on_main_thread(move || {
-                match crate::utils::paste(result_text, ah.clone()) {
-                    Ok(()) => log::info!("Picker text ops: result pasted (replaced selection)"),
-                    Err(e) => log::error!("Failed to paste picker text ops result: {}", e),
-                }
-                crate::overlay::hide_recording_overlay(&ah);
-                crate::tray::set_tray_state(&ah, crate::tray::TrayIconState::Idle);
-            })
-            .map_err(|e| {
-                crate::overlay::hide_recording_overlay(&app);
-                crate::tray::set_tray_state(&app, crate::tray::TrayIconState::Idle);
-                format!("Failed to run paste on main thread: {:?}", e)
-            })?;
-        }
-    }
+    session.output(result_text, output_behavior).await?;
 
     Ok(())
 }
@@ -582,48 +460,28 @@ pub fn save_tab_version(
 pub async fn generate_tab_label(text: String, app: AppHandle) -> Result<String, String> {
     let settings = get_settings(&app);
 
-    let provider = settings
-        .active_text_ops_provider()
-        .ok_or_else(|| "No active text ops provider configured".to_string())?
-        .clone();
-
-    let model = settings
-        .text_ops_models
-        .get(&provider.id)
-        .cloned()
-        .unwrap_or_default();
-
-    if model.is_empty() {
-        return Err("No model selected for text operations provider".to_string());
-    }
-
-    let api_key = settings
-        .post_process_api_keys
-        .get(&provider.id)
-        .cloned()
-        .unwrap_or_default();
-
-    let truncated = if text.len() > 500 {
-        &text[..500]
-    } else {
-        &text
-    };
-
+    let truncated = label_input(&text);
     let system_prompt = "Generate a concise 2-5 word title for this text. Return ONLY the title, no quotes or punctuation.".to_string();
+    process_text_operation(settings, truncated, system_prompt).await
+}
 
-    let result = crate::llm_client::send_chat_completion_with_schema(
-        &provider,
-        api_key,
-        &model,
-        truncated.to_string(),
-        Some(system_prompt),
-        None,
-        true,
-    )
-    .await
-    .map_err(|e| e)?;
+fn label_input(text: &str) -> &str {
+    text.char_indices()
+        .nth(500)
+        .map_or(text, |(end, _)| &text[..end])
+}
 
-    result.ok_or_else(|| "No content returned from provider".to_string())
+#[cfg(test)]
+mod tests {
+    use super::label_input;
+
+    #[test]
+    fn label_input_preserves_multibyte_text_boundaries() {
+        let text = "中".repeat(501);
+        let input = label_input(&text);
+        assert_eq!(input, "中".repeat(500));
+        assert_eq!(label_input("short label"), "short label");
+    }
 }
 
 #[tauri::command]

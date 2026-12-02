@@ -4,7 +4,7 @@ import { RefreshCcw, Settings } from "lucide-react";
 import { useTextOpsProviderState } from "./useTextOpsProviderState";
 import { ProviderSelect } from "../PostProcessingSettingsApi/ProviderSelect";
 import { ModelSelect } from "../PostProcessingSettingsApi/ModelSelect";
-import { BaseUrlField } from "../PostProcessingSettingsApi/BaseUrlField";
+import { CustomProviderFields } from "../PostProcessingSettingsApi/CustomProviderFields";
 import { ResetButton } from "../../ui/ResetButton";
 
 interface ModelSettingsPopoverProps {
@@ -56,7 +56,7 @@ export const ModelSettingsPopover: React.FC<ModelSettingsPopoverProps> = ({
   return (
     <div
       ref={popoverRef}
-      className="fixed w-72 bg-background border border-mid-gray/40 rounded-lg shadow-lg z-[60] isolate p-3 flex flex-col gap-2.5"
+      className="fixed w-72 bg-background border border-line-strong rounded-lg shadow-lg z-[60] isolate p-3 flex flex-col gap-2.5"
       style={{ top: rect.bottom + 4, left: rect.left }}
     >
       <div className="flex flex-col gap-1.5">
@@ -101,22 +101,17 @@ export const ModelSettingsPopover: React.FC<ModelSettingsPopoverProps> = ({
         </div>
       )}
 
-      {!state.isAppleProvider && state.selectedProvider?.id === "custom" && (
-        <div className="flex flex-col gap-1.5">
-          <span className="text-[10px] font-medium text-text/40 uppercase tracking-wider">
-            {t("settings.postProcessing.api.baseUrl.title")}
-          </span>
-          <BaseUrlField
-            value={state.baseUrl}
-            onBlur={state.handleBaseUrlChange}
-            placeholder={t("settings.postProcessing.api.baseUrl.placeholder")}
-            disabled={state.isBaseUrlUpdating}
-            className="w-full"
-          />
-        </div>
+      {!state.isAppleProvider && state.isCustomProvider && (
+        <CustomProviderFields
+          providerId={state.selectedProviderId}
+          baseUrl={state.baseUrl}
+          onBaseUrlChange={state.handleBaseUrlChange}
+          isBaseUrlUpdating={state.isBaseUrlUpdating}
+          compact
+        />
       )}
 
-      <div className="border-t border-mid-gray/20 pt-2">
+      <div className="border-t border-line pt-2">
         <button
           type="button"
           onClick={onGoToSettings}

@@ -37,6 +37,7 @@ export const useInsightsProviderState = (): InsightsProviderState => {
     refreshSettings,
     postProcessModelOptions,
     fetchPostProcessModels,
+    updatePostProcessBaseUrl,
   } = useSettings();
 
   const providers = settings?.post_process_providers || [];
@@ -102,10 +103,15 @@ export const useInsightsProviderState = (): InsightsProviderState => {
     [selectedProviderId, refreshSettings],
   );
 
-  const handleBaseUrlChange = useCallback((_value: string) => {
-    // Base URL is managed by the provider definition, not per-context.
-    // Insights shares providers with post-process, so no separate base URL.
-  }, []);
+  const handleBaseUrlChange = useCallback(
+    (value: string) => {
+      const trimmed = value.trim();
+      if (selectedProviderId === "custom" && trimmed && trimmed !== baseUrl) {
+        void updatePostProcessBaseUrl(selectedProviderId, trimmed);
+      }
+    },
+    [baseUrl, selectedProviderId, updatePostProcessBaseUrl],
+  );
 
   const handleApiKeyChange = useCallback(
     async (value: string) => {
@@ -194,7 +200,9 @@ export const useInsightsProviderState = (): InsightsProviderState => {
     return options;
   }, [availableModelsRaw, model]);
 
-  const isBaseUrlUpdating = false;
+  const isBaseUrlUpdating = isUpdating(
+    `post_process_base_url:${selectedProviderId}`,
+  );
   const isApiKeyUpdating = isUpdating(`insights_api_key:${selectedProviderId}`);
   const isModelUpdating = isUpdating(`insights_model:${selectedProviderId}`);
   const isFetchingModels = isUpdating(

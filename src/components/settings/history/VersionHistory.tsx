@@ -87,18 +87,15 @@ export const VersionHistory: React.FC<VersionHistoryProps> = ({ entry }) => {
     );
     if (matches.length > 0) {
       // Return the one with the highest ID (most recent)
-      return matches.reduce((latest, v) =>
-        v.id > latest.id ? v : latest,
-      ).id;
+      return matches.reduce((latest, v) => (v.id > latest.id ? v : latest)).id;
     }
     // Fallback: if no exact text+prompt match, try text-only match (latest)
     const textMatches = versions.filter(
       (v) => v.text === entry.post_processed_text,
     );
     if (textMatches.length > 0) {
-      return textMatches.reduce((latest, v) =>
-        v.id > latest.id ? v : latest,
-      ).id;
+      return textMatches.reduce((latest, v) => (v.id > latest.id ? v : latest))
+        .id;
     }
     return null;
   }, [
@@ -109,7 +106,7 @@ export const VersionHistory: React.FC<VersionHistoryProps> = ({ entry }) => {
   ]);
 
   return (
-    <div className="border-t border-mid-gray/20">
+    <div className="border-t border-line">
       {/* Toggle Bar */}
       <button
         onClick={handleToggle}
@@ -213,7 +210,7 @@ ExpandableText.displayName = "ExpandableText";
 
 const VersionConnector: React.FC = () => (
   <div className="flex pl-4">
-    <div className="w-0.5 h-4 bg-mid-gray/20" />
+    <div className="w-0.5 h-4 bg-line" />
   </div>
 );
 
@@ -240,9 +237,7 @@ const VersionCard: React.FC<VersionCardProps> = ({
   return (
     <div
       className={`rounded-md border p-3 ${
-        isActive
-          ? "border-logo-primary/50 bg-logo-primary/10"
-          : "border-mid-gray/20"
+        isActive ? "border-logo-primary/50 bg-logo-primary/10" : "border-line"
       }`}
     >
       <div className="flex items-center justify-between mb-2">
@@ -260,14 +255,14 @@ const VersionCard: React.FC<VersionCardProps> = ({
             {label}
           </span>
           {version.model_name === "Manual edit" ? (
-            <span className="flex items-center gap-1 text-[11px] px-1.5 py-0.5 rounded bg-mid-gray/10 text-text/40">
+            <span className="flex items-center gap-1 text-[11px] px-1.5 py-0.5 rounded bg-wash text-text/40">
               <Pencil width={10} height={10} />
               {version.target === "transcription"
                 ? t("settings.history.transcriptionEdit")
                 : t("settings.history.manualEdit")}
             </span>
           ) : version.model_name ? (
-            <span className="text-[11px] px-1.5 py-0.5 rounded bg-mid-gray/10 text-text/40">
+            <span className="text-[11px] px-1.5 py-0.5 rounded bg-wash text-text/40">
               {version.model_name}
             </span>
           ) : null}
@@ -322,9 +317,7 @@ const OriginalCard: React.FC<OriginalCardProps> = ({
   return (
     <div
       className={`rounded-md border p-3 ${
-        isActive
-          ? "border-logo-primary/50 bg-logo-primary/10"
-          : "border-mid-gray/20"
+        isActive ? "border-logo-primary/50 bg-logo-primary/10" : "border-line"
       }`}
     >
       <div className="flex items-center justify-between mb-2">

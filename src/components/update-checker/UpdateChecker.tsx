@@ -131,15 +131,13 @@ const UpdateChecker: React.FC<UpdateCheckerProps> = ({ className = "" }) => {
           className={`transition-colors disabled:opacity-50 tabular-nums ${
             availableVersion
               ? "text-logo-primary hover:text-logo-primary/80 font-medium"
-              : "text-text/60 hover:text-text/80"
+              : "text-ink-2 hover:text-text"
           }`}
         >
           {getUpdateStatusText()}
         </button>
       ) : (
-        <span className="text-text/60 tabular-nums">
-          {getUpdateStatusText()}
-        </span>
+        <span className="text-ink-2 tabular-nums">{getUpdateStatusText()}</span>
       )}
     </div>
   );

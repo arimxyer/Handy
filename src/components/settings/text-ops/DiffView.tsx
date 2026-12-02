@@ -22,7 +22,7 @@ export const DiffView: React.FC<DiffViewProps> = ({
   if (mode === "split") {
     return (
       <div className="grid grid-cols-2 gap-4">
-        <div className="whitespace-pre-wrap font-normal text-[15px] leading-relaxed text-text border-r border-mid-gray/20 pr-4">
+        <div className="whitespace-pre-wrap font-normal text-[15px] leading-relaxed text-text border-r border-line pr-4">
           {parts.map((part, i) => {
             if (part.added) return null;
             if (part.removed) {
